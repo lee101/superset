@@ -31,6 +31,7 @@ from superset.models.sql_lab import Query
 from superset.sql.parse import SQLScript
 from superset.sqllab.limiting_factor import LimitingFactor
 from superset.utils import core as utils, csv
+from superset.utils.retries import retry_call
 from superset.views.utils import _deserialize_results_payload
 
 logger = logging.getLogger(__name__)
@@ -90,7 +91,13 @@ class SqlResultExportCommand(BaseCommand):
             logger.info(
                 "Fetching CSV from results backend [%s]", self._query.results_key
             )
-            blob = results_backend.get(self._query.results_key)
+            blob = retry_call(
+                results_backend.get,
+                exception=Exception,
+                max_tries=3,
+                interval=1,
+                fargs=[self._query.results_key],
+            )
         if blob:
             logger.info("Decompressing")
             payload = utils.zlib_decompress(

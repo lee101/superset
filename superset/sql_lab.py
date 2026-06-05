@@ -67,6 +67,7 @@ from superset.utils.core import (
 )
 from superset.utils.dates import now_as_float
 from superset.utils.decorators import stats_timing
+from superset.utils.retries import retry_call
 from superset.utils.rls import apply_rls
 
 if TYPE_CHECKING:
@@ -598,8 +599,21 @@ def execute_sql_statements(  # noqa: C901
             )
             logger.debug("*** compressed payload size: %i", getsizeof(compressed))
 
-            # Store results in backend and check if write succeeded
-            write_success = results_backend.set(key, compressed, cache_timeout)
+            def _write_results() -> bool:
+                success = results_backend.set(key, compressed, cache_timeout)
+                if not success:
+                    raise Exception("results_backend.set returned falsy")
+                return success
+
+            try:
+                write_success = retry_call(
+                    _write_results,
+                    exception=Exception,
+                    max_tries=3,
+                    interval=1,
+                )
+            except Exception:
+                write_success = False
             if not write_success:
                 # Backend write failed - log error and don't set results_key
                 logger.error(

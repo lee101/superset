@@ -55,6 +55,7 @@ from superset.utils import json
 from superset.utils.core import override_user, zlib_compress
 from superset.utils.dates import now_as_float
 from superset.utils.decorators import stats_timing
+from superset.utils.retries import retry_call
 
 logger = logging.getLogger(__name__)
 
@@ -255,7 +256,21 @@ def _store_results_in_backend(
         logger.debug("*** serialized payload size: %i", len(serialized_payload))
         logger.debug("*** compressed payload size: %i", len(compressed))
 
-        write_success = results_backend.set(key, compressed, cache_timeout)
+        def _write_results() -> bool:
+            success = results_backend.set(key, compressed, cache_timeout)
+            if not success:
+                raise Exception("results_backend.set returned falsy")
+            return success
+
+        try:
+            write_success = retry_call(
+                _write_results,
+                exception=Exception,
+                max_tries=3,
+                interval=1,
+            )
+        except Exception:
+            write_success = False
         if not write_success:
             logger.error(
                 "Query %s: Failed to store results in backend, key: %s",
