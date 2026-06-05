@@ -120,8 +120,9 @@ class ACPClient:
             {"cwd": self.cwd, "mcpServers": mcp_servers or []},
             timeout=self.start_timeout,
         )
-        self.session_id = result["sessionId"]
-        return self.session_id
+        sid: str = result["sessionId"]
+        self.session_id = sid
+        return sid
 
     def close(self) -> None:
         self._closed = True
