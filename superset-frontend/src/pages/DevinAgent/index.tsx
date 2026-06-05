@@ -1,21 +1,3 @@
-/**
- * Licensed to the Apache Software Foundation (ASF) under one
- * or more contributor license agreements.  See the NOTICE file
- * distributed with this work for additional information
- * regarding copyright ownership.  The ASF licenses this file
- * to you under the Apache License, Version 2.0 (the
- * "License"); you may not use this file except in compliance
- * with the License.  You may obtain a copy of the License at
- *
- *   http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { styled } from '@apache-superset/core/theme';
 import { t } from '@apache-superset/core/translation';
@@ -338,9 +320,9 @@ export default function DevinAgent() {
               links: turn.links.some(l => l.url === event.url)
                 ? turn.links
                 : [
-                    ...turn.links,
-                    { url: event.url as string, kind: event.kind ?? 'chart' },
-                  ],
+                  ...turn.links,
+                  { url: event.url as string, kind: event.kind ?? 'chart' },
+                ],
             }));
           break;
         case 'model_fallback':
@@ -415,7 +397,7 @@ export default function DevinAgent() {
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
         let buffer = '';
-        for (;;) {
+        for (; ;) {
           const { done, value } = await reader.read();
           if (done) break;
           buffer += decoder.decode(value, { stream: true });
@@ -585,6 +567,7 @@ export default function DevinAgent() {
       </Transcript>
 
       <Composer>
+        onChange={e => setInput(e.target.value)}
         <Input.TextArea
           value={input}
           onChange={e => setInput(e.target.value)}
