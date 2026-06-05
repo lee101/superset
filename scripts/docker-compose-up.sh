@@ -46,12 +46,15 @@ PROJECT_NAME=$(echo "$DIR_NAME" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]/
 # Function to check if a port is available
 is_port_available() {
     local port=$1
-    if command -v lsof &> /dev/null; then
-        ! lsof -i ":$port" &> /dev/null
+    # Prefer ss/netstat: they see all listening sockets system-wide.
+    # lsof as non-root only sees the current user's sockets, so it misses
+    # ports held by other users (e.g. host postgres running as `postgres`).
+    if command -v ss &> /dev/null; then
+        ! ss -tuln 2>/dev/null | grep -q ":$port "
     elif command -v netstat &> /dev/null; then
         ! netstat -tuln 2>/dev/null | grep -q ":$port "
-    elif command -v ss &> /dev/null; then
-        ! ss -tuln 2>/dev/null | grep -q ":$port "
+    elif command -v lsof &> /dev/null; then
+        ! lsof -i ":$port" &> /dev/null
     else
         # If no tool available, assume port is available
         return 0
