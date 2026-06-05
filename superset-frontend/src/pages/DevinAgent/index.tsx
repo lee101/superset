@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { Link, useHistory, useParams } from 'react-router-dom';
 import { styled } from '@apache-superset/core/theme';
 import { t } from '@apache-superset/core/translation';
 import { SupersetClient } from '@superset-ui/core';
@@ -11,6 +12,8 @@ import {
   Typography,
 } from '@superset-ui/core/components';
 import { makeUrl } from 'src/utils/pathUtils';
+
+type ChatSummary = { id: string; title: string; changed_on: string | null };
 
 type StageKey = 'find' | 'transform' | 'visualize';
 type StageState = 'pending' | 'active' | 'done';
@@ -34,6 +37,8 @@ type AgentEvent = {
   model?: string;
   dashboard_url?: string | null;
   links?: string[];
+  attempt?: number;
+  reconnecting?: boolean;
 };
 
 type AgentLink = { url: string; kind: string };
@@ -60,6 +65,43 @@ type Turn = {
   error?: string;
 };
 
+const Shell = styled.div`
+  display: flex;
+  height: 100%;
+  width: 100%;
+  min-height: 0;
+`;
+
+const Sidebar = styled.div`
+  ${({ theme }) => `
+    width: 240px;
+    flex-shrink: 0;
+    border-inline-end: 1px solid ${theme.colorBorderSecondary};
+    display: flex;
+    flex-direction: column;
+    padding: ${theme.sizeUnit * 3}px ${theme.sizeUnit * 2}px;
+    gap: ${theme.sizeUnit * 2}px;
+    overflow-y: auto;
+  `}
+`;
+
+const ChatLink = styled(Link)`
+  ${({ theme }) => `
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: ${theme.sizeUnit}px;
+    padding: ${theme.sizeUnit}px ${theme.sizeUnit * 2}px;
+    border-radius: ${theme.borderRadius}px;
+    color: ${theme.colorText};
+    text-decoration: none;
+    &:hover { background: ${theme.colorBgTextHover}; }
+    &.active { background: ${theme.colorPrimaryBg}; }
+    .anticon { opacity: 0; }
+    &:hover .anticon { opacity: 0.6; }
+  `}
+`;
+
 const Page = styled.div`
   ${({ theme }) => `
     display: flex;
@@ -70,6 +112,7 @@ const Page = styled.div`
     max-width: 1000px;
     margin: 0 auto;
     width: 100%;
+    min-width: 0;
   `}
 `;
 
@@ -240,14 +283,92 @@ function FollowUpBar({
 }
 
 export default function DevinAgent() {
+  const { chatId: routeChatId } = useParams<{ chatId?: string }>();
+  const history = useHistory();
   const [input, setInput] = useState('');
   const [turns, setTurns] = useState<Turn[]>([]);
   const [busy, setBusy] = useState(false);
+  const [chats, setChats] = useState<ChatSummary[]>([]);
   const transcriptRef = useRef<HTMLDivElement>(null);
+  // The persisted chat id we own. Tracks routeChatId, but is set eagerly when we
+  // create a chat so the load effect doesn't re-fetch over a streaming session.
+  const chatIdRef = useRef<string | undefined>(routeChatId);
 
   useEffect(() => {
     transcriptRef.current?.scrollTo({ top: 1e9, behavior: 'smooth' });
   }, [turns]);
+
+  const refreshList = useCallback(() => {
+    SupersetClient.get({ endpoint: makeUrl('/devin/api/chats') })
+      .then(({ json }) => setChats((json as { result: ChatSummary[] }).result))
+      .catch(() => undefined);
+  }, []);
+
+  useEffect(() => {
+    refreshList();
+  }, [refreshList]);
+
+  // Load a saved chat when the URL points at one we haven't already loaded.
+  useEffect(() => {
+    if (!routeChatId) {
+      chatIdRef.current = undefined;
+      setTurns([]);
+      return;
+    }
+    if (routeChatId === chatIdRef.current && turns.length) return;
+    chatIdRef.current = routeChatId;
+    SupersetClient.get({
+      endpoint: makeUrl(`/devin/api/chats/${routeChatId}`),
+    })
+      .then(({ json }) => setTurns((json as { turns: Turn[] }).turns ?? []))
+      .catch(() => history.replace('/devin/'));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [routeChatId]);
+
+  // Persist the transcript: create on first save, replace thereafter.
+  const persist = useCallback(
+    (snapshot: Turn[]) => {
+      if (!snapshot.length) return;
+      const id = chatIdRef.current;
+      if (id) {
+        SupersetClient.put({
+          endpoint: makeUrl(`/devin/api/chats/${id}`),
+          jsonPayload: { turns: snapshot },
+        })
+          .then(() => refreshList())
+          .catch(() => undefined);
+      } else {
+        SupersetClient.post({
+          endpoint: makeUrl('/devin/api/chats'),
+          jsonPayload: { turns: snapshot },
+        })
+          .then(({ json }) => {
+            const newId = (json as { id: string }).id;
+            chatIdRef.current = newId;
+            history.replace(`/devin/${newId}`);
+            refreshList();
+          })
+          .catch(() => undefined);
+      }
+    },
+    [history, refreshList],
+  );
+
+  const deleteChat = useCallback(
+    (id: string, e: React.MouseEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      SupersetClient.delete({
+        endpoint: makeUrl(`/devin/api/chats/${id}`),
+      })
+        .then(() => {
+          refreshList();
+          if (id === chatIdRef.current) history.push('/devin/');
+        })
+        .catch(() => undefined);
+    },
+    [history, refreshList],
+  );
 
   const patchLast = useCallback((fn: (turn: Turn) => Turn) => {
     setTurns(prev => {
@@ -320,13 +441,21 @@ export default function DevinAgent() {
               links: turn.links.some(l => l.url === event.url)
                 ? turn.links
                 : [
-                  ...turn.links,
-                  { url: event.url as string, kind: event.kind ?? 'chart' },
-                ],
+                    ...turn.links,
+                    { url: event.url as string, kind: event.kind ?? 'chart' },
+                  ],
             }));
           break;
         case 'model_fallback':
           patchLast(turn => ({ ...turn, model: event.model }));
+          break;
+        case 'retry':
+          patchLast(turn => ({
+            ...turn,
+            reasoning: `${turn.reasoning}\n↻ ${
+              event.reconnecting ? t('reconnecting to agent') : t('retrying')
+            } (${event.attempt})…\n`,
+          }));
           break;
         case 'complete':
           patchLast(turn => ({
@@ -367,7 +496,11 @@ export default function DevinAgent() {
         },
       ]);
 
-      try {
+      // Stream one attempt. Returns true if the request reached the server
+      // (so the pipeline is running and a transport drop must NOT re-POST, to
+      // avoid launching a duplicate agent); false if the connection failed
+      // before any byte arrived, which is safe to retry.
+      const stream = async (): Promise<boolean> => {
         const csrfToken = await SupersetClient.getCSRFToken();
         const headers: Record<string, string> = {
           'Content-Type': 'application/json',
@@ -397,7 +530,7 @@ export default function DevinAgent() {
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
         let buffer = '';
-        for (; ;) {
+        for (;;) {
           const { done, value } = await reader.read();
           if (done) break;
           buffer += decoder.decode(value, { stream: true });
@@ -415,6 +548,41 @@ export default function DevinAgent() {
             }
           });
         }
+        return true;
+      };
+
+      const MAX_RECONNECTS = 3;
+      try {
+        for (let attempt = 0; ; attempt += 1) {
+          try {
+            await stream();
+            break;
+          } catch (err) {
+            // Only auto-reconnect a connection that failed to establish; once
+            // the server is streaming, the backend handles agent retries itself.
+            const transport =
+              err instanceof TypeError ||
+              (err instanceof Error &&
+                /network|fetch|load failed/i.test(err.message));
+            if (transport && attempt < MAX_RECONNECTS) {
+              const wait = Math.min(2 ** attempt, 8);
+              patchLast(turn => ({
+                ...turn,
+                status: 'running',
+                error: t('Connection lost — reconnecting (%s)…', attempt + 1),
+              }));
+              // eslint-disable-next-line no-await-in-loop
+              await new Promise(r => {
+                setTimeout(r, wait * 1000);
+              });
+              continue;
+            }
+            throw err;
+          }
+        }
+        patchLast(turn =>
+          turn.status === 'running' ? { ...turn, error: undefined } : turn,
+        );
       } catch (err) {
         patchLast(turn => ({
           ...turn,
@@ -423,9 +591,14 @@ export default function DevinAgent() {
         }));
       } finally {
         setBusy(false);
+        // Read the committed turns synchronously and persist the transcript.
+        setTurns(prev => {
+          persist(prev);
+          return prev;
+        });
       }
     },
-    [apply, busy, patchLast],
+    [apply, busy, patchLast, persist],
   );
 
   const sendRoot = useCallback(() => {
@@ -436,162 +609,185 @@ export default function DevinAgent() {
   }, [input, send]);
 
   return (
-    <Page>
-      <Header>
-        <Icons.ThunderboltOutlined style={{ fontSize: 28 }} />
-        <div>
-          <Typography.Title level={3} style={{ margin: 0 }}>
-            {t('Devin AI')}
-          </Typography.Title>
-          <Typography.Text type="secondary">
-            {t(
-              'Describe what you want to see — Devin finds data, models it, and builds a dashboard. Then refine any chart into a variant.',
-            )}
-          </Typography.Text>
-        </div>
-      </Header>
-
-      <Transcript ref={transcriptRef}>
-        {turns.map((turn, idx) => (
-          <Card key={idx} size="small">
-            {turn.parentLabel && (
-              <Typography.Text type="secondary">
-                {t('↳ variant of %s', turn.parentLabel)}
-              </Typography.Text>
-            )}
-            <Typography.Title
-              level={5}
-              style={{ marginTop: turn.parentLabel ? 4 : 0 }}
-            >
-              {turn.prompt}
+    <Shell>
+      <Sidebar>
+        <Button
+          type="primary"
+          icon={<Icons.PlusOutlined />}
+          onClick={() => history.push('/devin/')}
+          block
+        >
+          {t('New chat')}
+        </Button>
+        {chats.map(chat => (
+          <ChatLink
+            key={chat.id}
+            to={`/devin/${chat.id}`}
+            className={chat.id === routeChatId ? 'active' : ''}
+          >
+            <Typography.Text ellipsis style={{ flex: 1 }}>
+              {chat.title || t('Untitled')}
+            </Typography.Text>
+            <Icons.DeleteOutlined onClick={e => deleteChat(chat.id, e)} />
+          </ChatLink>
+        ))}
+      </Sidebar>
+      <Page>
+        <Header>
+          <Icons.ThunderboltOutlined style={{ fontSize: 28 }} />
+          <div>
+            <Typography.Title level={3} style={{ margin: 0 }}>
+              {t('Devin AI')}
             </Typography.Title>
+            <Typography.Text type="secondary">
+              {t(
+                'Describe what you want to see — Devin finds data, models it, and builds a dashboard. Then refine any chart into a variant.',
+              )}
+            </Typography.Text>
+          </div>
+        </Header>
 
-            <Stages>
-              {STAGES.map(stage => (
-                <Tag
-                  key={stage.key}
-                  color={
-                    turn.stages[stage.key] === 'done'
-                      ? 'success'
-                      : turn.stages[stage.key] === 'active'
-                        ? 'processing'
-                        : 'default'
-                  }
-                >
-                  {stage.label}
-                </Tag>
-              ))}
-              {turn.model && <Tag>{turn.model}</Tag>}
-            </Stages>
+        <Transcript ref={transcriptRef}>
+          {turns.map((turn, idx) => (
+            <Card key={idx} size="small">
+              {turn.parentLabel && (
+                <Typography.Text type="secondary">
+                  {t('↳ variant of %s', turn.parentLabel)}
+                </Typography.Text>
+              )}
+              <Typography.Title
+                level={5}
+                style={{ marginTop: turn.parentLabel ? 4 : 0 }}
+              >
+                {turn.prompt}
+              </Typography.Title>
 
-            <Panel
-              title={t('Reasoning')}
-              body={turn.reasoning}
-              live={turn.status === 'running'}
-              defaultOpen={turn.status === 'running'}
-            />
-            <Panel
-              title={t('Activity (%s steps)', turn.tools.length)}
-              body={turn.tools
-                .map(
-                  tool =>
-                    `${tool.status === 'completed' ? '✓' : '⋯'} ${tool.title}`,
-                )
-                .join('\n')}
-            />
+              <Stages>
+                {STAGES.map(stage => (
+                  <Tag
+                    key={stage.key}
+                    color={
+                      turn.stages[stage.key] === 'done'
+                        ? 'success'
+                        : turn.stages[stage.key] === 'active'
+                          ? 'processing'
+                          : 'default'
+                    }
+                  >
+                    {stage.label}
+                  </Tag>
+                ))}
+                {turn.model && <Tag>{turn.model}</Tag>}
+              </Stages>
 
-            {turn.message && (
-              <Typography.Paragraph style={{ whiteSpace: 'pre-wrap' }}>
-                {turn.message}
-              </Typography.Paragraph>
-            )}
+              <Panel
+                title={t('Reasoning')}
+                body={turn.reasoning}
+                live={turn.status === 'running'}
+                defaultOpen={turn.status === 'running'}
+              />
+              <Panel
+                title={t('Activity (%s steps)', turn.tools.length)}
+                body={turn.tools
+                  .map(
+                    tool =>
+                      `${tool.status === 'completed' ? '✓' : '⋯'} ${tool.title}`,
+                  )
+                  .join('\n')}
+              />
 
-            {turn.links
-              .filter(l => l.kind !== 'dashboard')
-              .map(link => (
-                <Artifact key={link.url}>
-                  <Typography.Link href={link.url} target="_blank">
-                    {t('Open chart')} ↗
-                  </Typography.Link>
+              {turn.message && (
+                <Typography.Paragraph style={{ whiteSpace: 'pre-wrap' }}>
+                  {turn.message}
+                </Typography.Paragraph>
+              )}
+
+              {turn.links
+                .filter(l => l.kind !== 'dashboard')
+                .map(link => (
+                  <Artifact key={link.url}>
+                    <Typography.Link href={link.url} target="_blank">
+                      {t('Open chart')} ↗
+                    </Typography.Link>
+                    <FollowUpBar
+                      busy={busy}
+                      onSubmit={text =>
+                        send(text, {
+                          parent_request: turn.prompt,
+                          artifact_url: link.url,
+                          artifact_kind: 'chart',
+                          artifact_label: t('a chart'),
+                        })
+                      }
+                    />
+                  </Artifact>
+                ))}
+
+              {turn.dashboardUrl && (
+                <Artifact>
+                  <Typography.Title level={5} style={{ margin: 0 }}>
+                    <Typography.Link href={turn.dashboardUrl} target="_blank">
+                      {t('Open dashboard')} ↗
+                    </Typography.Link>
+                  </Typography.Title>
+                  <DashboardFrame
+                    title={t('Dashboard preview')}
+                    src={`${turn.dashboardUrl}?standalone=1`}
+                  />
                   <FollowUpBar
                     busy={busy}
                     onSubmit={text =>
                       send(text, {
                         parent_request: turn.prompt,
-                        artifact_url: link.url,
-                        artifact_kind: 'chart',
-                        artifact_label: t('a chart'),
+                        artifact_url: turn.dashboardUrl as string,
+                        artifact_kind: 'dashboard',
+                        artifact_label: t('this dashboard'),
                       })
                     }
                   />
                 </Artifact>
-              ))}
-
-            {turn.dashboardUrl && (
-              <Artifact>
-                <Typography.Title level={5} style={{ margin: 0 }}>
-                  <Typography.Link href={turn.dashboardUrl} target="_blank">
-                    {t('Open dashboard')} ↗
-                  </Typography.Link>
-                </Typography.Title>
-                <DashboardFrame
-                  title={t('Dashboard preview')}
-                  src={`${turn.dashboardUrl}?standalone=1`}
-                />
-                <FollowUpBar
-                  busy={busy}
-                  onSubmit={text =>
-                    send(text, {
-                      parent_request: turn.prompt,
-                      artifact_url: turn.dashboardUrl as string,
-                      artifact_kind: 'dashboard',
-                      artifact_label: t('this dashboard'),
-                    })
-                  }
-                />
-              </Artifact>
-            )}
-
-            {turn.status === 'error' && (
-              <Typography.Text type="danger">{turn.error}</Typography.Text>
-            )}
-            {turn.status === 'running' &&
-              !turn.message &&
-              !turn.reasoning && (
-                <Typography.Text type="secondary">
-                  {t('Thinking…')}
-                </Typography.Text>
               )}
-          </Card>
-        ))}
-      </Transcript>
 
-      <Composer>
-        onChange={e => setInput(e.target.value)}
-        <Input.TextArea
-          value={input}
-          onChange={e => setInput(e.target.value)}
-          onPressEnter={e => {
-            if (!e.shiftKey) {
-              e.preventDefault();
-              sendRoot();
-            }
-          }}
-          placeholder={t(
-            'e.g. Show births per year as a line chart from the example data',
-          )}
-          autoSize={{ minRows: 1, maxRows: 4 }}
-          disabled={busy}
-        />
-        <Button
-          type="primary"
-          onClick={sendRoot}
-          loading={busy}
-          disabled={!input.trim()}
-        >
-          {t('Send')}
-        </Button>
-      </Composer>
-    </Page>
+              {turn.status === 'error' && (
+                <Typography.Text type="danger">{turn.error}</Typography.Text>
+              )}
+              {turn.status === 'running' &&
+                !turn.message &&
+                !turn.reasoning && (
+                  <Typography.Text type="secondary">
+                    {t('Thinking…')}
+                  </Typography.Text>
+                )}
+            </Card>
+          ))}
+        </Transcript>
+
+        <Composer>
+          <Input.TextArea
+            value={input}
+            onChange={e => setInput(e.target.value)}
+            onPressEnter={e => {
+              if (!e.shiftKey) {
+                e.preventDefault();
+                sendRoot();
+              }
+            }}
+            placeholder={t(
+              'e.g. Show births per year as a line chart from the example data',
+            )}
+            autoSize={{ minRows: 1, maxRows: 4 }}
+            disabled={busy}
+          />
+          <Button
+            type="primary"
+            onClick={sendRoot}
+            loading={busy}
+            disabled={!input.trim()}
+          >
+            {t('Send')}
+          </Button>
+        </Composer>
+      </Page>
+    </Shell>
   );
 }

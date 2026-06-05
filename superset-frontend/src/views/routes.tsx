@@ -307,7 +307,7 @@ export const routes: Routes = [
     Component: SqlLab,
   },
   {
-    path: '/devin/',
+    path: '/devin/:chatId?',
     Component: DevinAgent,
   },
   { path: '/user_info/', Component: UserInfo },

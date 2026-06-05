@@ -1,22 +1,52 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
 """Flask view + SSE chat endpoint for the Devin data agent."""
 
 from __future__ import annotations
 
 import logging
+import queue
+import threading
 from collections.abc import Iterator
+from typing import Any
+from uuid import UUID
 
-from flask import current_app, request, Response, stream_with_context
+from flask import current_app, g, request, Response, stream_with_context
 from flask_appbuilder.api import expose
 from flask_appbuilder.security.decorators import has_access, has_access_api
 
-from superset import event_logger
+from superset import db, event_logger
 from superset.devin_agent.mcp_setup import ensure_registered
+from superset.devin_agent.models import DevinChat
 from superset.devin_agent.orchestrator import DEFAULT_MODELS, DevinPipeline
 from superset.superset_typing import FlaskResponse
 from superset.utils import json
 from superset.views.base import BaseSupersetView
 
 logger = logging.getLogger(__name__)
+
+
+def _derive_title(turns: list[dict[str, Any]]) -> str:
+    """Use the first non-empty user prompt as the chat title."""
+    for turn in turns:
+        prompt = (turn.get("prompt") or "").strip()
+        if prompt:
+            return prompt[:255]
+    return "New chat"
 
 
 class DevinAgentView(BaseSupersetView):
@@ -54,14 +84,36 @@ class DevinAgentView(BaseSupersetView):
         models = config.get("DEVIN_AGENT_MODELS") or DEFAULT_MODELS
         pipeline = DevinPipeline(base_url=base_url, models=models)
 
+        # Run the pipeline in a worker thread feeding a queue, so the SSE
+        # generator can emit heartbeats during long silences (e.g. the visualize
+        # phase) and proxies don't idle-timeout the connection.
+        heartbeat = config.get("DEVIN_AGENT_HEARTBEAT_SECONDS", 15)
+
         def generate() -> Iterator[str]:
             yield "retry: 10000\n\n"
-            try:
-                for event in pipeline.run(message, context=context):
-                    yield f"data: {json.dumps(event)}\n\n"
-            except Exception as exc:  # noqa: BLE001
-                logger.exception("Devin chat stream failed")
-                yield f"data: {json.dumps({'type': 'error', 'message': str(exc)})}\n\n"
+            events: queue.Queue[Any] = queue.Queue()
+            done = object()
+
+            def worker() -> None:
+                try:
+                    for event in pipeline.run(message, context=context):
+                        events.put(event)
+                except Exception as exc:  # noqa: BLE001
+                    logger.exception("Devin chat stream failed")
+                    events.put({"type": "error", "message": str(exc)})
+                finally:
+                    events.put(done)
+
+            threading.Thread(target=worker, daemon=True).start()
+            while True:
+                try:
+                    event = events.get(timeout=heartbeat)
+                except queue.Empty:
+                    yield ": keepalive\n\n"  # SSE comment; ignored by the client
+                    continue
+                if event is done:
+                    break
+                yield f"data: {json.dumps(event)}\n\n"
             yield "event: end\ndata: {}\n\n"
 
         response = Response(
@@ -70,3 +122,78 @@ class DevinAgentView(BaseSupersetView):
         response.headers["Cache-Control"] = "no-cache"
         response.headers["X-Accel-Buffering"] = "no"  # disable proxy buffering
         return response
+
+    # --- Saved chats -----------------------------------------------------
+    # Per-user transcripts so /devin/<id> reloads history and re-renders its
+    # charts. A chat is owned by its creator; queries are scoped accordingly.
+
+    def _owned(self, chat_id: str) -> DevinChat | None:
+        try:
+            key = UUID(hex=chat_id)
+        except ValueError:
+            return None
+        return (
+            db.session.query(DevinChat)
+            .filter_by(uuid=key, created_by_fk=g.user.id)
+            .one_or_none()
+        )
+
+    @expose("/api/chats", methods=["GET"])
+    @has_access_api
+    def list_chats(self) -> FlaskResponse:
+        """List the current user's saved chats, most recently changed first."""
+        chats = (
+            db.session.query(DevinChat)
+            .filter_by(created_by_fk=g.user.id)
+            .order_by(DevinChat.changed_on.desc())
+            .all()
+        )
+        return self.json_response({"result": [c.to_summary() for c in chats]})
+
+    @expose("/api/chats", methods=["POST"])
+    @has_access_api
+    def create_chat(self) -> FlaskResponse:
+        """Create a saved chat from a transcript; returns its id."""
+        body = request.get_json(force=True, silent=True) or {}
+        turns = body.get("turns") if isinstance(body.get("turns"), list) else []
+        chat = DevinChat(
+            title=(body.get("title") or _derive_title(turns))[:255],
+            data=json.dumps(turns),
+        )
+        db.session.add(chat)
+        db.session.commit()
+        return self.json_response({"id": chat.uuid.hex}, status=201)
+
+    @expose("/api/chats/<chat_id>", methods=["GET"])
+    @has_access_api
+    def get_chat(self, chat_id: str) -> FlaskResponse:
+        """Return a saved chat's full transcript."""
+        chat = self._owned(chat_id)
+        if chat is None:
+            return self.json_response({"error": "Not found"}, status=404)
+        return self.json_response(chat.to_dict())
+
+    @expose("/api/chats/<chat_id>", methods=["PUT"])
+    @has_access_api
+    def save_chat(self, chat_id: str) -> FlaskResponse:
+        """Replace a saved chat's transcript (autosave after each turn)."""
+        chat = self._owned(chat_id)
+        if chat is None:
+            return self.json_response({"error": "Not found"}, status=404)
+        body = request.get_json(force=True, silent=True) or {}
+        turns = body.get("turns") if isinstance(body.get("turns"), list) else []
+        chat.data = json.dumps(turns)
+        chat.title = (body.get("title") or _derive_title(turns))[:255]
+        db.session.commit()
+        return self.json_response({"id": chat.uuid.hex})
+
+    @expose("/api/chats/<chat_id>", methods=["DELETE"])
+    @has_access_api
+    def delete_chat(self, chat_id: str) -> FlaskResponse:
+        """Delete one of the current user's saved chats."""
+        chat = self._owned(chat_id)
+        if chat is None:
+            return self.json_response({"error": "Not found"}, status=404)
+        db.session.delete(chat)
+        db.session.commit()
+        return self.json_response({"id": chat_id})

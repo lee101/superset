@@ -1,3 +1,19 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
 """Minimal synchronous ACP (Agent Client Protocol) client for the Devin CLI.
 
 Speaks JSON-RPC 2.0 over the stdio of ``devin acp``. A background reader thread
@@ -38,9 +54,37 @@ class ACPError(RuntimeError):
 class _RetryableError(Exception):
     """Internal: a retryable agent error (e.g. transient model capacity)."""
 
-    def __init__(self, message: str) -> None:
+    def __init__(self, message: str, *, agent_died: bool = False) -> None:
         super().__init__(message)
         self.message = message
+        # When the agent subprocess is gone we must respawn before retrying.
+        self.agent_died = agent_died
+
+
+# Substrings marking a transient failure worth retrying/reconnecting rather than
+# surfacing to the user (network blips, capacity limits, gateway hiccups).
+_TRANSIENT_MARKERS = (
+    "network error",
+    "timeout",
+    "timed out",
+    "connection",
+    "econnreset",
+    "econnrefused",
+    "socket hang up",
+    "overloaded",
+    "temporarily unavailable",
+    "rate limit",
+    "too many requests",
+    "502",
+    "503",
+    "504",
+    "429",
+)
+
+
+def _is_transient(text: str) -> bool:
+    lowered = text.lower()
+    return any(marker in lowered for marker in _TRANSIENT_MARKERS)
 
 
 class ACPClient:
@@ -107,6 +151,26 @@ class ACPClient:
         self.session_id = result["sessionId"]
         return self.session_id
 
+    def _reconnect(self) -> None:
+        """Respawn the agent subprocess and open a fresh session.
+
+        Used when the launched agent dies mid-turn. The new session loses the
+        prior conversation, so the caller re-sends the full prompt; the phased
+        prompt is self-contained, so the agent simply restarts the work.
+        """
+        logger.info("Reconnecting to ACP agent")
+        try:
+            if self.proc and self.proc.poll() is None:
+                self.proc.terminate()
+                self.proc.wait(timeout=5)
+        except Exception:  # noqa: BLE001
+            if self.proc:
+                self.proc.kill()
+        # Drop any stale frames (e.g. the old process_exit sentinel).
+        self._inbox = queue.Queue()
+        self.start()
+        self.new_session()
+
     def close(self) -> None:
         self._closed = True
         if self.proc and self.proc.poll() is None:
@@ -137,23 +201,41 @@ class ACPClient:
         attempt = 0
         while True:
             attempt += 1
-            pid = self._send(
-                "session/prompt",
-                {
-                    "sessionId": self.session_id,
-                    "prompt": [{"type": "text", "text": text}],
-                },
-            )
             try:
+                pid = self._send(
+                    "session/prompt",
+                    {
+                        "sessionId": self.session_id,
+                        "prompt": [{"type": "text", "text": text}],
+                    },
+                )
                 yield from self._drain(pid, timeout)
                 return
-            except _RetryableError as exc:
+            except (_RetryableError, BrokenPipeError, OSError) as exc:
+                died = isinstance(exc, _RetryableError) and exc.agent_died
+                died = died or isinstance(exc, (BrokenPipeError, OSError))
+                message = getattr(exc, "message", str(exc))
                 if attempt > self.max_retries:
-                    raise ACPError(exc.message) from exc
+                    raise ACPError(message) from exc
                 delay = min(2**attempt, 20)
-                logger.info("ACP retryable error, retry %s in %ss", attempt, delay)
-                yield {"type": "retry", "attempt": attempt, "message": exc.message}
+                logger.info(
+                    "ACP retryable error (agent_died=%s), retry %s in %ss: %s",
+                    died,
+                    attempt,
+                    delay,
+                    message,
+                )
+                yield {
+                    "type": "retry",
+                    "attempt": attempt,
+                    "message": message,
+                    "reconnecting": died,
+                }
                 time.sleep(delay)
+                if died or self.proc is None or self.proc.poll() is not None:
+                    # The agent it launched is gone; respawn and reopen a session
+                    # before re-sending the prompt.
+                    self._reconnect()
 
     def _drain(self, pid: int, timeout: float) -> Iterator[dict[str, Any]]:
         while True:
@@ -163,16 +245,20 @@ class ACPClient:
                 raise ACPError("Timed out waiting for agent response") from exc
 
             if msg.get("__type") == "process_exit":
-                raise ACPError("ACP agent process exited")
+                raise _RetryableError("ACP agent process exited", agent_died=True)
             if msg.get("__type") == "response":
                 if msg.get("id") != pid:
                     continue
                 err = msg.get("error")
                 if err:
-                    if isinstance(err, dict) and (err.get("data") or {}).get(
+                    flagged = isinstance(err, dict) and (err.get("data") or {}).get(
                         "cognition.ai/retryable"
-                    ):
-                        raise _RetryableError(err.get("message", "retryable error"))
+                    )
+                    message = (
+                        err.get("message", "") if isinstance(err, dict) else str(err)
+                    )
+                    if flagged or _is_transient(message or str(err)):
+                        raise _RetryableError(message or "retryable error")
                     raise ACPError(str(err))
                 result = msg.get("result") or {}
                 yield {

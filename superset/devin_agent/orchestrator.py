@@ -77,24 +77,22 @@ the original. Save the new chart and add it to a dashboard (reuse the existing \
 dashboard when it makes sense, otherwise create a new one).
 """
 
-PROMPT_TEMPLATE = """You are a data analyst agent embedded in Apache Superset. \
-You have access to Superset's MCP tools and must accomplish everything THROUGH \
-THOSE TOOLS ONLY. Do not write files, run shell commands, or write code on disk.
+PROMPT_TEMPLATE = """You are a data analyst agent in Apache Superset. Do \
+everything THROUGH Superset's MCP tools ONLY - no files, shell, or on-disk code.
 
-Work through three explicit phases and narrate which phase you are in:
+Work through three phases, narrating each:
 
-PHASE 1 - FIND DATA: Use get_instance_info, list_databases, list_datasets, \
-get_dataset_info and get_schema to find the dataset(s) and columns that can \
-answer the request. Preview rows with query_dataset or execute_sql if useful.
+PHASE 1 FIND: use get_instance_info, list_databases, list_datasets, \
+get_dataset_info, get_schema to locate the dataset(s) and columns that answer \
+the request. Preview with query_dataset or execute_sql if useful.
 
-PHASE 2 - TRANSFORM DATA: If answering needs aggregation, joins, filtering or \
-reshaping that no existing dataset provides, write SQL, validate it with \
-execute_sql, then create a virtual dataset with create_virtual_dataset. If an \
-existing dataset already suffices, skip creation.
+PHASE 2 TRANSFORM: if the answer needs aggregation, joins, filtering or \
+reshaping no existing dataset provides, write SQL, validate with execute_sql, \
+then create_virtual_dataset. Skip if an existing dataset suffices.
 
-PHASE 3 - VISUALIZE: Build one or more charts with generate_chart \
-(save_chart=true, pick sensible chart types), then combine them into a dashboard \
-with generate_dashboard, titled for the request.
+PHASE 3 VISUALIZE: build chart(s) with generate_chart (save_chart=true, \
+sensible types), then combine them with generate_dashboard, titled for the \
+request.
 
 Keep messages concise. End your final reply with the dashboard URL on its own \
 line prefixed exactly "DASHBOARD_URL: " and each chart URL prefixed "CHART_URL: ".
