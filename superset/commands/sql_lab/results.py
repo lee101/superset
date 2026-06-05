@@ -34,6 +34,7 @@ from superset.models.sql_lab import Query
 from superset.sqllab.utils import apply_display_max_row_configuration_if_require
 from superset.utils import core as utils
 from superset.utils.dates import now_as_float
+from superset.utils.retries import retry_call
 from superset.views.utils import _deserialize_results_payload
 
 logger = logging.getLogger(__name__)
@@ -101,7 +102,13 @@ class SqlExecutionResultsCommand(BaseCommand):
 
         # Now fetch results from backend (query exists, so this is a valid request)
         read_from_results_backend_start = now_as_float()
-        self._blob = results_backend.get(self._key)
+        self._blob = retry_call(
+            results_backend.get,
+            exception=Exception,
+            max_tries=3,
+            interval=1,
+            fargs=[self._key],
+        )
         stats_logger.timing(
             "sqllab.query.results_backend_read",
             now_as_float() - read_from_results_backend_start,

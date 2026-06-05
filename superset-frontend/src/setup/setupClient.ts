@@ -57,10 +57,24 @@ function getDefaultConfiguration(): ClientConfig {
     };
   };
 
+  const retryStatusCodes: number[] =
+    retryConfig.SUPERSET_CLIENT_RETRY_STATUS_CODES || [502, 503, 504];
+
   const fetchRetryOptions = {
     retries: retryConfig.SUPERSET_CLIENT_RETRY_ATTEMPTS || 3,
     retryDelay: createRetryDelayFunction(),
-    retryOn: retryConfig.SUPERSET_CLIENT_RETRY_STATUS_CODES || [502, 503, 504],
+    retryOn(attempt: number, error: Error | null, response: Response | null) {
+      if (
+        error !== null &&
+        (error.name === 'TypeError' || error.message === 'Failed to fetch')
+      ) {
+        return true;
+      }
+      if (response !== null && retryStatusCodes.includes(response.status)) {
+        return true;
+      }
+      return false;
+    },
   };
 
   return {

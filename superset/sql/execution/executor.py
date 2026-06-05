@@ -77,6 +77,7 @@ from superset.exceptions import (
 from superset.extensions import cache_manager
 from superset.sql.parse import SQLScript
 from superset.utils import core as utils
+from superset.utils.retries import retry_call
 
 if TYPE_CHECKING:
     from superset_core.queries.types import (
@@ -1054,7 +1055,13 @@ class SQLExecutor:
 
             results_backend = results_backend_manager.results_backend
             if results_backend is not None:
-                blob = results_backend.get(query.results_key)
+                blob = retry_call(
+                    results_backend.get,
+                    exception=Exception,
+                    max_tries=3,
+                    interval=1,
+                    fargs=[query.results_key],
+                )
                 if blob:
                     try:
                         from superset.utils.core import zlib_decompress

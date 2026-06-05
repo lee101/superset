@@ -32,7 +32,19 @@ export const CACHE_KEY = '@SUPERSET-UI/CONNECTION';
 export const DEFAULT_FETCH_RETRY_OPTIONS: FetchRetryOptions = {
   retries: 3,
   retryDelay: 1000,
-  retryOn: [502, 503, 504],
+  retryOn(
+    _attempt: number,
+    error: Error | null,
+    response: Response | null,
+  ): boolean {
+    if (error !== null) {
+      return true;
+    }
+    if (response !== null && [502, 503, 504].includes(response.status)) {
+      return true;
+    }
+    return false;
+  },
 };
 
 export const COMMON_ERR_MESSAGES = {
