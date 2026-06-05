@@ -460,6 +460,18 @@ class SupersetAppInitializer:  # pylint: disable=too-many-public-methods
         appbuilder.add_view_no_menu(RoleRestAPI)
         appbuilder.add_view_no_menu(UserInfoView)
 
+        if self.config.get("DEVIN_AGENT_ENABLED"):
+            from superset.devin_agent.api import DevinAgentView
+
+            appbuilder.add_view_no_menu(DevinAgentView)
+            appbuilder.add_link(
+                "Devin AI",
+                label=_("Devin AI"),
+                href=f"{app_root}/devin/",
+                icon="fa-robot",
+                category="",
+            )
+
         #
         # Add links
         #

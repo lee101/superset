@@ -120,6 +120,10 @@ const SqlLab = lazy(
   () => import(/* webpackChunkName: "SqlLab" */ 'src/pages/SqlLab'),
 );
 
+const DevinAgent = lazy(
+  () => import(/* webpackChunkName: "DevinAgent" */ 'src/pages/DevinAgent'),
+);
+
 const AllEntities = lazy(
   () => import(/* webpackChunkName: "AllEntities" */ 'src/pages/AllEntities'),
 );
@@ -320,6 +324,10 @@ export const routes: Routes = [
   {
     path: '/sqllab/',
     Component: SqlLab,
+  },
+  {
+    path: '/devin/',
+    Component: DevinAgent,
   },
   { path: '/user_info/', Component: UserInfo },
   {
