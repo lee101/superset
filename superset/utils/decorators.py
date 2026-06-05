@@ -42,6 +42,7 @@ def statsd_gauge(metric_prefix: str | None = None) -> Callable[..., Any]:
         Handle sending statsd gauge metric from any method or function
         """
 
+        @wraps(f)
         def wrapped(*args: Any, **kwargs: Any) -> Any:
             metric_prefix_ = metric_prefix or f.__name__
             try:
@@ -62,6 +63,26 @@ def statsd_gauge(metric_prefix: str | None = None) -> Callable[..., Any]:
     return decorate
 
 
+_ALLOWED_LOG_CONTEXT_KEYS = frozenset(
+    {
+        "slice_id",
+        "dashboard_id",
+        "dataset_id",
+        "execution_id",
+        "report_schedule_id",
+    }
+)
+
+
+def _filter_context(mapping: dict[str, Any]) -> dict[str, Any]:
+    """Return only allowed, non-None entries from *mapping*."""
+    return {
+        key: value
+        for key, value in mapping.items()
+        if key in _ALLOWED_LOG_CONTEXT_KEYS and value is not None
+    }
+
+
 def logs_context(
     context_func: Callable[..., dict[Any, Any]] | None = None,
     **ctx_kwargs: int | str | UUID | None,
@@ -72,62 +93,22 @@ def logs_context(
     """
 
     def decorate(f: Callable[..., Any]) -> Callable[..., Any]:
+        @wraps(f)
         def wrapped(*args: Any, **kwargs: Any) -> Any:
             if not hasattr(g, "logs_context"):
                 g.logs_context = {}
 
-            # limit data that can be saved to logs_context
-            # in order to prevent antipatterns
-            available_logs_context_keys = [
-                "slice_id",
-                "dashboard_id",
-                "dataset_id",
-                "execution_id",
-                "report_schedule_id",
-            ]
-            # set value from kwargs from
-            # wrapper function if it exists
-            # e.g. @logs_context()
-            #      def my_func(slice_id=None, **kwargs)
-            #
-            #      my_func(slice_id=2)
-            logs_context_data = {
-                key: val
-                for key, val in kwargs.items()
-                if key in available_logs_context_keys
-                if val is not None
-            }
+            logs_context_data = _filter_context(kwargs)
 
             try:
-                # if keys are passed in to decorator directly, add them to logs_context
-                # by overriding values from kwargs
-                # e.g. @logs_context(slice_id=1, dashboard_id=1)
-                logs_context_data.update(
-                    {
-                        key: ctx_kwargs.get(key)
-                        for key in available_logs_context_keys
-                        if ctx_kwargs.get(key) is not None
-                    }
-                )
+                logs_context_data.update(_filter_context(ctx_kwargs))
 
                 if context_func is not None:
-                    # if a context function is passed in, call it and add the
-                    # returned values to logs_context
-                    # context_func=lambda *args, **kwargs: {
-                    # "slice_id": 1, "dashboard_id": 1
-                    # }
                     logs_context_data.update(
-                        {
-                            key: value
-                            for key, value in context_func(*args, **kwargs).items()
-                            if key in available_logs_context_keys
-                            if value is not None
-                        }
+                        _filter_context(context_func(*args, **kwargs))
                     )
 
             except (TypeError, KeyError, AttributeError):
-                # do nothing if the key doesn't exist
-                # or context is not callable
                 logger.warning("Invalid data was passed to the logs context decorator")
 
             g.logs_context.update(logs_context_data)
@@ -150,9 +131,7 @@ def stats_timing(stats_key: str, stats_logger: BaseStatsLogger) -> Iterator[floa
 
 def arghash(args: Any, kwargs: Any) -> int:
     """Simple argument hash with kwargs sorted."""
-    sorted_args = tuple(
-        x if hasattr(x, "__repr__") else x for x in [*args, *sorted(kwargs.items())]
-    )
+    sorted_args = (*args, *sorted(kwargs.items()))
     return hash(sorted_args)
 
 
@@ -162,22 +141,25 @@ def debounce(duration: float | int = 0.1) -> Callable[..., Any]:
     """
 
     def decorate(f: Callable[..., Any]) -> Callable[..., Any]:
-        last: dict[str, Any] = {"t": None, "input": None, "output": None}
+        last_call_ts: list[float | None] = [None]
+        last_hash: list[int | None] = [None]
+        last_result: list[Any] = [None]
 
+        @wraps(f)
         def wrapped(*args: Any, **kwargs: Any) -> Any:
             now = time.time()
             updated_hash = arghash(args, kwargs)
             if (
-                last["t"] is None
-                or now - last["t"] >= duration
-                or last["input"] != updated_hash
+                last_call_ts[0] is None
+                or now - last_call_ts[0] >= duration
+                or last_hash[0] != updated_hash
             ):
                 result = f(*args, **kwargs)
-                last["t"] = time.time()
-                last["input"] = updated_hash
-                last["output"] = result
+                last_call_ts[0] = time.time()
+                last_hash[0] = updated_hash
+                last_result[0] = result
                 return result
-            return last["output"]
+            return last_result[0]
 
         return wrapped
 
