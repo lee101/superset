@@ -17,6 +17,7 @@
 
 
 import logging
+import time
 import uuid
 from contextlib import nullcontext
 from inspect import isclass
@@ -25,6 +26,7 @@ from unittest.mock import call, Mock, patch
 
 import pytest
 from pytest_mock import MockerFixture
+from sqlalchemy.exc import SQLAlchemyError
 
 from superset.utils import decorators
 from superset.utils.backports import StrEnum
@@ -346,3 +348,243 @@ def test_transacation_nested(mocker: MockerFixture) -> None:
         nested()
     db.session.commit.assert_not_called()
     db.session.rollback.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# arghash
+# ---------------------------------------------------------------------------
+
+
+def test_arghash_same_args_same_hash() -> None:
+    assert decorators.arghash((1, 2), {"a": 3}) == decorators.arghash((1, 2), {"a": 3})
+
+
+def test_arghash_different_args_different_hash() -> None:
+    assert decorators.arghash((1,), {"a": 1}) != decorators.arghash((2,), {"a": 1})
+
+
+def test_arghash_kwarg_order_irrelevant() -> None:
+    h1 = decorators.arghash((), {"b": 2, "a": 1})
+    h2 = decorators.arghash((), {"a": 1, "b": 2})
+    assert h1 == h2
+
+
+def test_arghash_empty() -> None:
+    assert decorators.arghash((), {}) == decorators.arghash((), {})
+
+
+# ---------------------------------------------------------------------------
+# _filter_context
+# ---------------------------------------------------------------------------
+
+
+def test_filter_context_keeps_allowed_keys() -> None:
+    result = decorators._filter_context(
+        {
+            "slice_id": 1,
+            "dashboard_id": 2,
+            "dataset_id": 3,
+            "execution_id": 4,
+            "report_schedule_id": 5,
+        }
+    )
+    assert result == {
+        "slice_id": 1,
+        "dashboard_id": 2,
+        "dataset_id": 3,
+        "execution_id": 4,
+        "report_schedule_id": 5,
+    }
+
+
+def test_filter_context_strips_disallowed_keys() -> None:
+    result = decorators._filter_context({"slice_id": 1, "bad_key": 99})
+    assert result == {"slice_id": 1}
+
+
+def test_filter_context_strips_none_values() -> None:
+    result = decorators._filter_context({"slice_id": None, "dashboard_id": 2})
+    assert result == {"dashboard_id": 2}
+
+
+def test_filter_context_empty_mapping() -> None:
+    assert decorators._filter_context({}) == {}
+
+
+# ---------------------------------------------------------------------------
+# stats_timing
+# ---------------------------------------------------------------------------
+
+
+def test_stats_timing() -> None:
+    mock_logger = Mock()
+    with decorators.stats_timing("my_key", mock_logger) as start:
+        assert isinstance(start, float)
+    mock_logger.timing.assert_called_once()
+    call_args = mock_logger.timing.call_args
+    assert call_args[0][0] == "my_key"
+    assert call_args[0][1] >= 0
+
+
+def test_stats_timing_on_exception() -> None:
+    mock_logger = Mock()
+    with pytest.raises(ValueError, match="boom"):
+        with decorators.stats_timing("err_key", mock_logger):
+            raise ValueError("boom")
+    mock_logger.timing.assert_called_once()
+    assert mock_logger.timing.call_args[0][0] == "err_key"
+
+
+# ---------------------------------------------------------------------------
+# on_error
+# ---------------------------------------------------------------------------
+
+
+def test_on_error_catches_and_reraises() -> None:
+    ex = SQLAlchemyError("db fail")
+    with pytest.raises(SQLAlchemyError):
+        decorators.on_error(ex)
+
+
+def test_on_error_catches_without_reraise() -> None:
+    ex = SQLAlchemyError("db fail")
+    # reraise=None means the exception is silently swallowed
+    decorators.on_error(ex, reraise=None)
+
+
+def test_on_error_propagates_uncaught() -> None:
+    ex = RuntimeError("unexpected")
+    with pytest.raises(RuntimeError, match="unexpected"):
+        decorators.on_error(ex)
+
+
+def test_on_error_logs_exception_attribute() -> None:
+    ex = SQLAlchemyError("db fail")
+    ex.exception = "inner error"
+    with patch("superset.utils.decorators.logger") as mock_log:
+        with pytest.raises(SQLAlchemyError):
+            decorators.on_error(ex)
+        mock_log.exception.assert_called_once_with("inner error")
+
+
+# ---------------------------------------------------------------------------
+# on_security_exception
+# ---------------------------------------------------------------------------
+
+
+def test_on_security_exception() -> None:
+    mock_self = Mock()
+    mock_self.response.return_value = "forbidden"
+    ex = Exception("no access")
+    result = decorators.on_security_exception(mock_self, ex)
+    assert result == "forbidden"
+    mock_self.response.assert_called_once_with(403, message="no access")
+
+
+# ---------------------------------------------------------------------------
+# statsd_gauge — prefix fallback to __name__
+# ---------------------------------------------------------------------------
+
+
+def test_statsd_gauge_uses_function_name_as_prefix() -> None:
+    @decorators.statsd_gauge()
+    def my_special_func() -> str:
+        return "OK"
+
+    with patch("superset.extensions.stats_logger_manager.instance.gauge") as mock:
+        my_special_func()
+        mock.assert_called_once_with("my_special_func.ok", 1)
+
+
+# ---------------------------------------------------------------------------
+# debounce — custom duration re-executes after expiry
+# ---------------------------------------------------------------------------
+
+
+def test_debounce_reexecutes_after_duration() -> None:
+    call_count = Mock()
+
+    @decorators.debounce(duration=0.05)
+    def counter(x: int) -> int:
+        call_count()
+        return x
+
+    counter(1)
+    assert call_count.call_count == 1
+
+    # Within duration window — should return cached result
+    counter(1)
+    assert call_count.call_count == 1
+
+    # After the duration has elapsed
+    time.sleep(0.06)
+    counter(1)
+    assert call_count.call_count == 2
+
+
+# ---------------------------------------------------------------------------
+# suppress_logging — root logger (None)
+# ---------------------------------------------------------------------------
+
+
+def test_suppress_logging_root_logger() -> None:
+    handler = ListHandler()
+    root = logging.getLogger(None)
+    original_level = root.getEffectiveLevel()
+    root.setLevel(logging.DEBUG)
+    root.addHandler(handler)
+    try:
+        with decorators.suppress_logging(None):
+            root.warning("suppressed")
+            root.critical("also suppressed by default level")
+        assert len(handler.log_records) == 1
+        assert handler.log_records[0].levelname == "CRITICAL"
+    finally:
+        root.removeHandler(handler)
+        root.setLevel(original_level)
+
+
+# ---------------------------------------------------------------------------
+# @wraps preservation — decorators should preserve __name__ and __doc__
+# ---------------------------------------------------------------------------
+
+
+def test_statsd_gauge_preserves_function_metadata() -> None:
+    @decorators.statsd_gauge("prefix")
+    def documented_func() -> None:
+        """This is a docstring."""
+
+    assert documented_func.__name__ == "documented_func"
+    assert documented_func.__doc__ == "This is a docstring."
+
+
+def test_debounce_preserves_function_metadata() -> None:
+    @decorators.debounce()
+    def documented_func() -> None:
+        """Debounce docstring."""
+
+    assert documented_func.__name__ == "documented_func"
+    assert documented_func.__doc__ == "Debounce docstring."
+
+
+@patch("superset.utils.decorators.g")
+def test_logs_context_preserves_function_metadata(flask_g_mock: Mock) -> None:
+    flask_g_mock.logs_context = {}
+
+    @decorators.logs_context()
+    def documented_func() -> None:
+        """Logs context docstring."""
+
+    assert documented_func.__name__ == "documented_func"
+    assert documented_func.__doc__ == "Logs context docstring."
+
+
+def test_transaction_preserves_function_metadata(mocker: MockerFixture) -> None:
+    mocker.patch("superset.db")
+
+    @decorators.transaction()
+    def documented_func() -> None:
+        """Transaction docstring."""
+
+    assert documented_func.__name__ == "documented_func"
+    assert documented_func.__doc__ == "Transaction docstring."
