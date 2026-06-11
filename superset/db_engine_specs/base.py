@@ -809,11 +809,7 @@ class BaseEngineSpec:  # pylint: disable=too-many-public-methods
         if code_verifier:
             req_body["code_verifier"] = code_verifier
 
-        response = (
-            requests.post(uri, data=req_body, timeout=timeout)
-            if config["request_content_type"] == "data"
-            else requests.post(uri, json=req_body, timeout=timeout)
-        )
+        response = cls._post_oauth2_request(uri, req_body, config, timeout)
         response.raise_for_status()
         return response.json()
 
@@ -834,15 +830,55 @@ class BaseEngineSpec:  # pylint: disable=too-many-public-methods
             "refresh_token": refresh_token,
             "grant_type": "refresh_token",
         }
-        response = (
-            requests.post(uri, data=req_body, timeout=timeout)
-            if config["request_content_type"] == "data"
-            else requests.post(uri, json=req_body, timeout=timeout)
-        )
+        response = cls._post_oauth2_request(uri, req_body, config, timeout)
         if response.status_code in (400, 401, 403):
             raise OAuth2TokenRefreshError(response.text)
         response.raise_for_status()
         return response.json()
+
+    @classmethod
+    def _post_oauth2_request(
+        cls,
+        uri: str,
+        req_body: dict[str, str],
+        config: OAuth2ClientConfig,
+        timeout: float,
+        max_retries: int = 3,
+    ) -> requests.Response:
+        """Post an OAuth2 token request with retry on transient network errors.
+
+        Retries on connection errors and timeouts using exponential backoff.
+        Non-retryable HTTP errors (4xx, 5xx) are returned immediately for the
+        caller to handle.
+        """
+        last_exc: Exception | None = None
+        for attempt in range(max_retries):
+            try:
+                return (
+                    requests.post(uri, data=req_body, timeout=timeout)
+                    if config["request_content_type"] == "data"
+                    else requests.post(uri, json=req_body, timeout=timeout)
+                )
+            except (
+                requests.exceptions.ConnectionError,
+                requests.exceptions.Timeout,
+            ) as ex:
+                last_exc = ex
+                if attempt < max_retries - 1:
+                    import time
+
+                    delay = min(2 ** (attempt + 1), 16)
+                    logger.warning(
+                        "OAuth2 token request to %s failed (attempt %s/%s): %s. "
+                        "Retrying in %ss...",
+                        uri,
+                        attempt + 1,
+                        max_retries,
+                        ex,
+                        delay,
+                    )
+                    time.sleep(delay)
+        raise last_exc  # type: ignore[misc]
 
     @classmethod
     def get_allows_alias_in_select(

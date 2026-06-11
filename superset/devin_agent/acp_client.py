@@ -148,8 +148,9 @@ class ACPClient:
             {"cwd": self.cwd, "mcpServers": mcp_servers or []},
             timeout=self.start_timeout,
         )
-        self.session_id = result["sessionId"]
-        return self.session_id
+        session_id: str = result["sessionId"]
+        self.session_id = session_id
+        return session_id
 
     def _reconnect(self) -> None:
         """Respawn the agent subprocess and open a fresh session.
@@ -292,7 +293,43 @@ class ACPClient:
     def _request(
         self, method: str, params: dict[str, Any], timeout: float = 120.0
     ) -> dict[str, Any]:
-        """Send a request and block until its response, discarding notifications."""
+        """Send a request and block until its response, discarding notifications.
+
+        Retries on transient errors (timeouts, agent crashes) up to 2 extra
+        attempts with exponential backoff.
+        """
+        max_attempts = 3
+        for attempt in range(max_attempts):
+            try:
+                return self._request_once(method, params, timeout)
+            except ACPError as exc:
+                msg_str = str(exc)
+                is_transient = (
+                    "Timed out" in msg_str
+                    or "exited while waiting" in msg_str
+                    or _is_transient(msg_str)
+                )
+                if not is_transient or attempt >= max_attempts - 1:
+                    raise
+                delay = min(2 ** (attempt + 1), 10)
+                logger.warning(
+                    "ACP request '%s' failed (attempt %s/%s): %s. Retrying in %ss...",
+                    method,
+                    attempt + 1,
+                    max_attempts,
+                    exc,
+                    delay,
+                )
+                time.sleep(delay)
+                # If the process died, respawn before retrying
+                if self.proc is None or self.proc.poll() is not None:
+                    self._reconnect()
+        raise ACPError(f"All {max_attempts} attempts failed for {method}")
+
+    def _request_once(
+        self, method: str, params: dict[str, Any], timeout: float = 120.0
+    ) -> dict[str, Any]:
+        """Send a request and block until its response (single attempt)."""
         pid = self._send(method, params)
         while True:
             try:

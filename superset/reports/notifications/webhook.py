@@ -94,7 +94,15 @@ class WebhookNotification(BaseNotification):
         return files
 
     @backoff.on_exception(
-        backoff.expo, NotificationUnprocessableException, factor=10, base=2, max_tries=5
+        backoff.expo,
+        (
+            NotificationUnprocessableException,
+            requests.exceptions.ConnectionError,
+            requests.exceptions.Timeout,
+        ),
+        factor=10,
+        base=2,
+        max_tries=5,
     )
     @statsd_gauge("reports.webhook.send")
     def send(self) -> None:
