@@ -155,7 +155,8 @@ class DevinAgentView(BaseSupersetView):
     def create_chat(self) -> FlaskResponse:
         """Create a saved chat from a transcript; returns its id."""
         body = request.get_json(force=True, silent=True) or {}
-        turns = body.get("turns") if isinstance(body.get("turns"), list) else []
+        raw_turns = body.get("turns")
+        turns: list[dict[str, Any]] = raw_turns if isinstance(raw_turns, list) else []
         chat = DevinChat(
             title=(body.get("title") or _derive_title(turns))[:255],
             data=json.dumps(turns),
@@ -181,7 +182,8 @@ class DevinAgentView(BaseSupersetView):
         if chat is None:
             return self.json_response({"error": "Not found"}, status=404)
         body = request.get_json(force=True, silent=True) or {}
-        turns = body.get("turns") if isinstance(body.get("turns"), list) else []
+        raw_turns = body.get("turns")
+        turns: list[dict[str, Any]] = raw_turns if isinstance(raw_turns, list) else []
         chat.data = json.dumps(turns)
         chat.title = (body.get("title") or _derive_title(turns))[:255]
         db.session.commit()

@@ -26,6 +26,7 @@ from typing import Any, Callable, Dict, Generic, List, Literal, Type, TypeVar
 from flask_appbuilder.models.sqla.interface import SQLAInterface
 from pydantic import BaseModel
 from sqlalchemy import func
+from sqlalchemy.exc import OperationalError
 
 from superset.daos.base import BaseDAO, ColumnOperator, ColumnOperatorEnum
 from superset.extensions import db
@@ -112,6 +113,19 @@ class BaseCore(ABC):
     def _log_warning(self, message: str) -> None:
         """Log a warning message."""
         self.logger.warning(message)
+
+    @staticmethod
+    def _reset_db_session() -> None:
+        """Reset the DB session after a stale-connection error."""
+        _logger = logging.getLogger(__name__)
+        try:
+            db.session.rollback()  # pylint: disable=consider-using-transaction
+        except Exception:  # noqa: BLE001, S110
+            _logger.debug("Rollback failed during session reset", exc_info=True)
+        try:
+            db.session.remove()  # pylint: disable=consider-using-transaction
+        except Exception:  # noqa: BLE001, S110
+            _logger.debug("Session remove failed during reset", exc_info=True)
 
 
 class ModelListCore(BaseCore, Generic[L]):
@@ -314,17 +328,32 @@ class ModelListCore(BaseCore, Generic[L]):
 
         self._validate_order_column(order_column)
 
-        # Query the DAO
+        # Query the DAO with retry on stale DB connections
         items: List[Any]
-        items, total_count = self._call_dao_list(
-            filters=filters,
-            order_column=order_column or "changed_on",
-            order_direction=str(order_direction or "desc"),
-            page=page,
-            page_size=page_size,
-            search=search,
-            columns_to_load=columns_to_load,
-        )
+        try:
+            items, total_count = self._call_dao_list(
+                filters=filters,
+                order_column=order_column or "changed_on",
+                order_direction=str(order_direction or "desc"),
+                page=page,
+                page_size=page_size,
+                search=search,
+                columns_to_load=columns_to_load,
+            )
+        except OperationalError:
+            self._log_warning(
+                "Stale DB connection in list query, resetting session and retrying"
+            )
+            self._reset_db_session()
+            items, total_count = self._call_dao_list(
+                filters=filters,
+                order_column=order_column or "changed_on",
+                order_direction=str(order_direction or "desc"),
+                page=page,
+                page_size=page_size,
+                search=search,
+                columns_to_load=columns_to_load,
+            )
         # Serialize items
         item_objs = []
         for item in items:
@@ -543,7 +572,15 @@ class ModelGetInfoCore(BaseCore):
 
     def run_tool(self, identifier: int | str) -> BaseModel:
         try:
-            obj = self._find_object(identifier)
+            try:
+                obj = self._find_object(identifier)
+            except OperationalError:
+                self._log_warning(
+                    "Stale DB connection in get-info query, "
+                    "resetting session and retrying"
+                )
+                self._reset_db_session()
+                obj = self._find_object(identifier)
             if obj is None:
                 error_data = self.error_schema(
                     error=(
