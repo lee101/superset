@@ -113,7 +113,13 @@ def scheduler(self: Task) -> None:  # pylint: disable=unused-argument
             execute.apply_async((active_schedule.id,), **async_options)
 
 
-@celery_app.task(name="reports.execute", bind=True)
+@celery_app.task(
+    name="reports.execute",
+    bind=True,
+    autoretry_for=(ReportScheduleUnexpectedError,),
+    retry_kwargs={"max_retries": 2, "countdown": 30},
+    retry_backoff=True,
+)
 def execute(self: Task, report_schedule_id: int) -> None:
     stats_logger: BaseStatsLogger = current_app.config["STATS_LOGGER"]
     stats_logger.incr("reports.execute")

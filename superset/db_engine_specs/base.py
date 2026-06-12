@@ -38,6 +38,7 @@ from typing import (
 from urllib.parse import urlencode, urljoin
 from uuid import UUID, uuid4
 
+import backoff
 import pandas as pd
 import requests
 from apispec import APISpec
@@ -794,6 +795,8 @@ class BaseEngineSpec:  # pylint: disable=too-many-public-methods
 
         If code_verifier is provided (PKCE flow), it will be included in the
         token request per RFC 7636.
+
+        Retries on transient network/server errors with exponential backoff.
         """
         timeout = app.config["DATABASE_OAUTH2_TIMEOUT"].total_seconds()
         uri = config["token_request_uri"]
@@ -809,13 +812,22 @@ class BaseEngineSpec:  # pylint: disable=too-many-public-methods
         if code_verifier:
             req_body["code_verifier"] = code_verifier
 
-        response = (
-            requests.post(uri, data=req_body, timeout=timeout)
-            if config["request_content_type"] == "data"
-            else requests.post(uri, json=req_body, timeout=timeout)
+        @backoff.on_exception(
+            backoff.expo,
+            (requests.ConnectionError, requests.Timeout),
+            max_tries=3,
+            factor=2,
         )
-        response.raise_for_status()
-        return response.json()
+        def _do_token_request() -> OAuth2TokenResponse:
+            response = (
+                requests.post(uri, data=req_body, timeout=timeout)
+                if config["request_content_type"] == "data"
+                else requests.post(uri, json=req_body, timeout=timeout)
+            )
+            response.raise_for_status()
+            return response.json()
+
+        return _do_token_request()
 
     @classmethod
     def get_oauth2_fresh_token(
@@ -825,6 +837,8 @@ class BaseEngineSpec:  # pylint: disable=too-many-public-methods
     ) -> OAuth2TokenResponse:
         """
         Refresh an access token that has expired.
+
+        Retries on transient network/server errors with exponential backoff.
         """
         timeout = app.config["DATABASE_OAUTH2_TIMEOUT"].total_seconds()
         uri = config["token_request_uri"]
@@ -834,15 +848,25 @@ class BaseEngineSpec:  # pylint: disable=too-many-public-methods
             "refresh_token": refresh_token,
             "grant_type": "refresh_token",
         }
-        response = (
-            requests.post(uri, data=req_body, timeout=timeout)
-            if config["request_content_type"] == "data"
-            else requests.post(uri, json=req_body, timeout=timeout)
+
+        @backoff.on_exception(
+            backoff.expo,
+            (requests.ConnectionError, requests.Timeout),
+            max_tries=3,
+            factor=2,
         )
-        if response.status_code in (400, 401, 403):
-            raise OAuth2TokenRefreshError(response.text)
-        response.raise_for_status()
-        return response.json()
+        def _do_refresh_request() -> OAuth2TokenResponse:
+            response = (
+                requests.post(uri, data=req_body, timeout=timeout)
+                if config["request_content_type"] == "data"
+                else requests.post(uri, json=req_body, timeout=timeout)
+            )
+            if response.status_code in (400, 401, 403):
+                raise OAuth2TokenRefreshError(response.text)
+            response.raise_for_status()
+            return response.json()
+
+        return _do_refresh_request()
 
     @classmethod
     def get_allows_alias_in_select(
