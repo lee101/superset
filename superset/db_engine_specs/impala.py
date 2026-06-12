@@ -25,8 +25,10 @@ from typing import Any, Optional, TYPE_CHECKING
 
 import requests
 from flask import current_app as app
+from requests.adapters import HTTPAdapter
 from sqlalchemy import types
 from sqlalchemy.engine.reflection import Inspector
+from urllib3.util.retry import Retry
 
 from superset import db
 from superset.constants import QUERY_EARLY_CANCEL_KEY, TimeGrain
@@ -210,7 +212,12 @@ class ImpalaEngineSpec(BaseEngineSpec):
         try:
             impala_host = query.database.url_object.host
             url = f"http://{impala_host}:25000/cancel_query?query_id={cancel_query_id}"
-            response = requests.post(url, timeout=3)
+            session = requests.Session()
+            retries = Retry(
+                total=2, backoff_factor=0.5, status_forcelist=[502, 503, 504]
+            )
+            session.mount("http://", HTTPAdapter(max_retries=retries))
+            response = session.post(url, timeout=3)
         except Exception:  # pylint: disable=broad-except
             return False
 
