@@ -136,7 +136,10 @@ def execute(self: Task, report_schedule_id: int) -> None:
         logger.exception(
             "An unexpected error occurred while executing the report: %s", task_id
         )
-        self.update_state(state="FAILURE")
+        try:
+            self.retry(countdown=30, max_retries=2)
+        except self.MaxRetriesExceededError:
+            self.update_state(state="FAILURE")
     except CommandException as ex:
         logger_func, level = get_logger_from_status(ex.status)
         logger_func(
