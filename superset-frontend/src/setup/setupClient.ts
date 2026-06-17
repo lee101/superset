@@ -41,17 +41,15 @@ function getDefaultConfiguration(): ClientConfig {
     const multiplier =
       retryConfig.SUPERSET_CLIENT_RETRY_BACKOFF_MULTIPLIER || 2;
     const maxDelay = retryConfig.SUPERSET_CLIENT_RETRY_MAX_DELAY || 10000;
+    const jitterMax = retryConfig.SUPERSET_CLIENT_RETRY_JITTER_MAX || 1000;
 
     return (attempt: number) => {
-      // Calculate exponential backoff: baseDelay * Math.pow(multiplier, attempt)
-      const safeAttempt = Math.min(attempt, 10); // Limit attempt to prevent overflow
+      const safeAttempt = Math.min(attempt, 10);
       const exponentialDelay = baseDelay * Math.pow(multiplier, safeAttempt);
-
-      // Apply max delay cap
       const cappedDelay = Math.min(exponentialDelay, maxDelay);
 
-      // Add random jitter to prevent thundering herd
-      const jitter = Math.random() * cappedDelay;
+      // Add bounded random jitter to prevent thundering herd
+      const jitter = Math.random() * Math.min(jitterMax, cappedDelay * 0.25);
 
       return cappedDelay + jitter;
     };

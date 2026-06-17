@@ -95,6 +95,7 @@ from superset.utils.oauth2 import (
     generate_code_verifier,
     get_oauth2_redirect_uri,
 )
+from superset.utils.retries import retry_call
 
 if TYPE_CHECKING:
     from superset.connectors.sqla.models import TableColumn
@@ -809,10 +810,18 @@ class BaseEngineSpec:  # pylint: disable=too-many-public-methods
         if code_verifier:
             req_body["code_verifier"] = code_verifier
 
-        response = (
-            requests.post(uri, data=req_body, timeout=timeout)
-            if config["request_content_type"] == "data"
-            else requests.post(uri, json=req_body, timeout=timeout)
+        def _do_token_request() -> requests.Response:
+            return (
+                requests.post(uri, data=req_body, timeout=timeout)
+                if config["request_content_type"] == "data"
+                else requests.post(uri, json=req_body, timeout=timeout)
+            )
+
+        response = retry_call(
+            _do_token_request,
+            exception=requests.exceptions.ConnectionError,
+            max_tries=3,
+            interval=1,
         )
         response.raise_for_status()
         return response.json()
@@ -834,10 +843,19 @@ class BaseEngineSpec:  # pylint: disable=too-many-public-methods
             "refresh_token": refresh_token,
             "grant_type": "refresh_token",
         }
-        response = (
-            requests.post(uri, data=req_body, timeout=timeout)
-            if config["request_content_type"] == "data"
-            else requests.post(uri, json=req_body, timeout=timeout)
+
+        def _do_refresh_request() -> requests.Response:
+            return (
+                requests.post(uri, data=req_body, timeout=timeout)
+                if config["request_content_type"] == "data"
+                else requests.post(uri, json=req_body, timeout=timeout)
+            )
+
+        response = retry_call(
+            _do_refresh_request,
+            exception=requests.exceptions.ConnectionError,
+            max_tries=3,
+            interval=1,
         )
         if response.status_code in (400, 401, 403):
             raise OAuth2TokenRefreshError(response.text)

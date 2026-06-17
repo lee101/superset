@@ -144,9 +144,10 @@ def get_query_giveup_handler(_: Any) -> None:
 
 
 @backoff.on_exception(
-    backoff.constant,
+    backoff.expo,
     SqlLabException,
-    interval=1,
+    factor=1,
+    max_value=10,
     on_backoff=get_query_backoff_handler,
     on_giveup=get_query_giveup_handler,
     max_tries=5,
