@@ -544,22 +544,77 @@ class GlobalErrorHandlerMiddleware(Middleware):
     """
     Global error handler middleware that provides consistent error responses
     and proper error logging for all MCP tool calls.
+
+    Includes automatic retry for transient database errors
+    (OperationalError, TimeoutError, ConnectionError) with session
+    cleanup between attempts.
     """
+
+    #: Maximum number of attempts for transient DB errors.
+    _MAX_TRANSIENT_RETRIES = 2
+    #: Exception types eligible for automatic retry.
+    _TRANSIENT_EXCEPTIONS = (OperationalError, TimeoutError, ConnectionError)
 
     async def on_message(
         self,
         context: MiddlewareContext,
         call_next: Callable[[MiddlewareContext], Awaitable[Any]],
     ) -> Any:
-        """Handle all message types with consistent error handling"""
+        """Handle all message types with consistent error handling.
+
+        Transient database errors (stale connections, SSL drops) are retried
+        once after a session reset so that short-lived connection blips do
+        not surface as user-visible failures.
+        """
         start_time = time.time()
         tool_name = getattr(context.message, "name", "unknown")
 
+        last_error: Exception | None = None
+        for attempt in range(self._MAX_TRANSIENT_RETRIES):
+            try:
+                return await call_next(context)
+            except self._TRANSIENT_EXCEPTIONS as e:
+                last_error = e
+                if attempt < self._MAX_TRANSIENT_RETRIES - 1:
+                    logger.warning(
+                        "Transient DB error in %s (attempt %s/%s), "
+                        "resetting session and retrying: %s",
+                        tool_name,
+                        attempt + 1,
+                        self._MAX_TRANSIENT_RETRIES,
+                        type(e).__name__,
+                    )
+                    self._cleanup_db_session()
+                    continue
+                # Final attempt failed — fall through to error handler
+                break
+            except Exception as e:
+                duration_ms = int((time.time() - start_time) * 1000)
+                return await self._handle_error(e, context, tool_name, duration_ms)
+
+        duration_ms = int((time.time() - start_time) * 1000)
+        return await self._handle_error(
+            last_error or RuntimeError("All retry attempts exhausted"),
+            context,
+            tool_name,
+            duration_ms,
+        )
+
+    @staticmethod
+    def _cleanup_db_session() -> None:
+        """Reset the SQLAlchemy session after a transient DB error."""
         try:
-            return await call_next(context)
-        except Exception as e:
-            duration_ms = int((time.time() - start_time) * 1000)
-            return await self._handle_error(e, context, tool_name, duration_ms)
+            from superset.extensions import db
+
+            db.session.rollback()  # pylint: disable=consider-using-transaction
+        except Exception:  # noqa: BLE001, S110
+            pass
+        try:
+            from superset.extensions import db
+
+            db.session.remove()  # pylint: disable=consider-using-transaction
+        except Exception:  # noqa: BLE001, S110
+            pass
 
     async def _handle_error(  # noqa: C901
         self,

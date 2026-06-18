@@ -25,6 +25,8 @@ instance metrics, dashboard breakdowns, database breakdowns, and activity summar
 import logging
 from typing import Any, Dict
 
+from sqlalchemy.exc import OperationalError
+
 from superset.mcp_service.system.schemas import (
     DashboardBreakdown,
     DatabaseBreakdown,
@@ -37,60 +39,99 @@ from superset.mcp_service.system.schemas import (
 logger = logging.getLogger(__name__)
 
 
+def _reset_db_session() -> None:
+    """Reset the DB session after a transient connection error."""
+    from superset.extensions import db
+
+    try:
+        db.session.rollback()  # pylint: disable=consider-using-transaction
+    except Exception:  # noqa: BLE001, S110
+        pass
+    try:
+        db.session.remove()  # pylint: disable=consider-using-transaction
+    except Exception:  # noqa: BLE001, S110
+        pass
+
+
 def calculate_dashboard_breakdown(
     base_counts: Dict[str, int],
     time_metrics: Dict[str, Dict[str, int]],
     dao_classes: Dict[str, Any],
 ) -> DashboardBreakdown:
-    """Calculate detailed dashboard breakdown metrics."""
-    try:
-        from superset.daos.base import ColumnOperator, ColumnOperatorEnum
-        from superset.extensions import db
-        from superset.models.dashboard import Dashboard
+    """Calculate detailed dashboard breakdown metrics.
 
-        dashboard_dao = dao_classes["dashboards"]
+    Retries once on ``OperationalError`` to handle stale DB connections.
+    """
+    for attempt in range(2):
+        try:
+            from superset.daos.base import ColumnOperator, ColumnOperatorEnum
+            from superset.extensions import db
+            from superset.models.dashboard import Dashboard
 
-        # Published vs unpublished
-        published_count = dashboard_dao.count(
-            column_operators=[
-                ColumnOperator(col="published", opr=ColumnOperatorEnum.eq, value=True)
-            ]
-        )
-        unpublished_count = base_counts.get("total_dashboards", 0) - published_count
+            dashboard_dao = dao_classes["dashboards"]
 
-        # Certified dashboards
-        certified_count = dashboard_dao.count(
-            column_operators=[
-                ColumnOperator(
-                    col="certified_by", opr=ColumnOperatorEnum.is_not_null, value=None
+            # Published vs unpublished
+            published_count = dashboard_dao.count(
+                column_operators=[
+                    ColumnOperator(
+                        col="published", opr=ColumnOperatorEnum.eq, value=True
+                    )
+                ]
+            )
+            unpublished_count = base_counts.get("total_dashboards", 0) - published_count
+
+            # Certified dashboards
+            certified_count = dashboard_dao.count(
+                column_operators=[
+                    ColumnOperator(
+                        col="certified_by",
+                        opr=ColumnOperatorEnum.is_not_null,
+                        value=None,
+                    )
+                ]
+            )
+
+            # Dashboards with/without charts
+            dashboards_with_charts = (
+                db.session.query(Dashboard).join(Dashboard.slices).distinct().count()
+            )
+            dashboards_without_charts = max(
+                0, base_counts.get("total_dashboards", 0) - dashboards_with_charts
+            )
+
+            return DashboardBreakdown(
+                published=published_count,
+                unpublished=unpublished_count,
+                certified=certified_count,
+                with_charts=dashboards_with_charts,
+                without_charts=dashboards_without_charts,
+            )
+        except OperationalError:
+            if attempt == 0:
+                logger.warning(
+                    "Transient DB error in calculate_dashboard_breakdown, retrying"
                 )
-            ]
-        )
-
-        # Dashboards with/without charts
-        dashboards_with_charts = (
-            db.session.query(Dashboard).join(Dashboard.slices).distinct().count()
-        )
-        dashboards_without_charts = max(
-            0, base_counts.get("total_dashboards", 0) - dashboards_with_charts
-        )
-
-        return DashboardBreakdown(
-            published=published_count,
-            unpublished=unpublished_count,
-            certified=certified_count,
-            with_charts=dashboards_with_charts,
-            without_charts=dashboards_without_charts,
-        )
-    except Exception:
-        # Return empty breakdown on error
-        return DashboardBreakdown(
-            published=0,
-            unpublished=0,
-            certified=0,
-            with_charts=0,
-            without_charts=0,
-        )
+                _reset_db_session()
+                continue
+            return DashboardBreakdown(
+                published=0,
+                unpublished=0,
+                certified=0,
+                with_charts=0,
+                without_charts=0,
+            )
+        except Exception:
+            return DashboardBreakdown(
+                published=0,
+                unpublished=0,
+                certified=0,
+                with_charts=0,
+                without_charts=0,
+            )
+    # Unreachable, but keeps mypy happy
+    return DashboardBreakdown(
+        published=0, unpublished=0, certified=0, with_charts=0, without_charts=0
+    )
 
 
 def calculate_database_breakdown(
@@ -98,29 +139,40 @@ def calculate_database_breakdown(
     time_metrics: Dict[str, Dict[str, int]],
     dao_classes: Dict[str, Any],
 ) -> DatabaseBreakdown:
-    """Calculate database type breakdown."""
-    try:
-        from superset.extensions import db
-        from superset.models.core import Database
+    """Calculate database type breakdown.
 
-        # Get database types distribution
-        db_types = db.session.query(
-            Database.database_name, Database.sqlalchemy_uri
-        ).all()
+    Retries once on ``OperationalError`` to handle stale DB connections.
+    """
+    for attempt in range(2):
+        try:
+            from superset.extensions import db
+            from superset.models.core import Database
 
-        type_counts: Dict[str, int] = {}
-        for _name, uri in db_types:
-            if uri:
-                # Extract database type from SQLAlchemy URI
-                db_type = uri.split("://")[0] if "://" in uri else "unknown"
-                type_counts[db_type] = type_counts.get(db_type, 0) + 1
-            else:
-                type_counts["unknown"] = type_counts.get("unknown", 0) + 1
+            # Get database types distribution
+            db_types = db.session.query(
+                Database.database_name, Database.sqlalchemy_uri
+            ).all()
 
-        return DatabaseBreakdown(by_type=type_counts)
-    except Exception:
-        # Return empty breakdown on error
-        return DatabaseBreakdown(by_type={})
+            type_counts: Dict[str, int] = {}
+            for _name, uri in db_types:
+                if uri:
+                    db_type = uri.split("://")[0] if "://" in uri else "unknown"
+                    type_counts[db_type] = type_counts.get(db_type, 0) + 1
+                else:
+                    type_counts["unknown"] = type_counts.get("unknown", 0) + 1
+
+            return DatabaseBreakdown(by_type=type_counts)
+        except OperationalError:
+            if attempt == 0:
+                logger.warning(
+                    "Transient DB error in calculate_database_breakdown, retrying"
+                )
+                _reset_db_session()
+                continue
+            return DatabaseBreakdown(by_type={})
+        except Exception:
+            return DatabaseBreakdown(by_type={})
+    return DatabaseBreakdown(by_type={})
 
 
 def calculate_instance_summary(
@@ -128,44 +180,55 @@ def calculate_instance_summary(
     time_metrics: Dict[str, Dict[str, int]],
     dao_classes: Dict[str, Any],
 ) -> InstanceSummary:
-    """Calculate instance summary with computed metrics."""
-    try:
-        from flask_appbuilder.security.sqla.models import Role
+    """Calculate instance summary with computed metrics.
 
-        from superset.extensions import db
+    Retries once on ``OperationalError`` to handle stale DB connections.
+    """
+    _empty = InstanceSummary(
+        total_dashboards=0,
+        total_charts=0,
+        total_datasets=0,
+        total_databases=0,
+        total_users=0,
+        total_roles=0,
+        total_tags=0,
+        avg_charts_per_dashboard=0.0,
+    )
+    for attempt in range(2):
+        try:
+            from flask_appbuilder.security.sqla.models import Role
 
-        # Add roles count (no DAO available)
-        total_roles = db.session.query(Role).count()
+            from superset.extensions import db
 
-        # Calculate average charts per dashboard
-        total_dashboards = base_counts.get("total_dashboards", 0)
-        total_charts = base_counts.get("total_charts", 0)
-        avg_charts_per_dashboard = (
-            (total_charts / total_dashboards) if total_dashboards > 0 else 0
-        )
+            total_roles = db.session.query(Role).count()
 
-        return InstanceSummary(
-            total_dashboards=total_dashboards,
-            total_charts=total_charts,
-            total_datasets=base_counts.get("total_datasets", 0),
-            total_databases=base_counts.get("total_databases", 0),
-            total_users=base_counts.get("total_users", 0),
-            total_roles=total_roles,
-            total_tags=base_counts.get("total_tags", 0),
-            avg_charts_per_dashboard=round(avg_charts_per_dashboard, 2),
-        )
-    except Exception:
-        # Return empty summary on error
-        return InstanceSummary(
-            total_dashboards=0,
-            total_charts=0,
-            total_datasets=0,
-            total_databases=0,
-            total_users=0,
-            total_roles=0,
-            total_tags=0,
-            avg_charts_per_dashboard=0.0,
-        )
+            total_dashboards = base_counts.get("total_dashboards", 0)
+            total_charts = base_counts.get("total_charts", 0)
+            avg_charts_per_dashboard = (
+                (total_charts / total_dashboards) if total_dashboards > 0 else 0
+            )
+
+            return InstanceSummary(
+                total_dashboards=total_dashboards,
+                total_charts=total_charts,
+                total_datasets=base_counts.get("total_datasets", 0),
+                total_databases=base_counts.get("total_databases", 0),
+                total_users=base_counts.get("total_users", 0),
+                total_roles=total_roles,
+                total_tags=base_counts.get("total_tags", 0),
+                avg_charts_per_dashboard=round(avg_charts_per_dashboard, 2),
+            )
+        except OperationalError:
+            if attempt == 0:
+                logger.warning(
+                    "Transient DB error in calculate_instance_summary, retrying"
+                )
+                _reset_db_session()
+                continue
+            return _empty
+        except Exception:
+            return _empty
+    return _empty
 
 
 def calculate_recent_activity(
