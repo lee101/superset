@@ -26,6 +26,7 @@ from typing import Any, Callable, Dict, Generic, List, Literal, Type, TypeVar
 from flask_appbuilder.models.sqla.interface import SQLAInterface
 from pydantic import BaseModel
 from sqlalchemy import func
+from sqlalchemy.exc import OperationalError
 
 from superset.daos.base import BaseDAO, ColumnOperator, ColumnOperatorEnum
 from superset.extensions import db
@@ -112,6 +113,35 @@ class BaseCore(ABC):
     def _log_warning(self, message: str) -> None:
         """Log a warning message."""
         self.logger.warning(message)
+
+    @staticmethod
+    def _reset_db_session() -> None:
+        """Reset the DB session after a transient connection error."""
+        try:
+            db.session.rollback()  # pylint: disable=consider-using-transaction
+        except Exception:  # noqa: BLE001, S110
+            pass
+        try:
+            db.session.remove()  # pylint: disable=consider-using-transaction
+        except Exception:  # noqa: BLE001, S110
+            pass
+
+    def _with_db_retry(self, func: Callable[..., T], *args: Any, **kwargs: Any) -> T:
+        """Execute *func* with one automatic retry on transient DB errors.
+
+        On ``OperationalError`` the session is cleaned up and the call is
+        retried once.  This covers common production transients such as
+        stale SSL connections and idle-timeout disconnects.
+        """
+        try:
+            return func(*args, **kwargs)
+        except OperationalError as exc:
+            self._log_warning(
+                f"Transient DB error in {func.__name__}, "
+                f"resetting session and retrying: {exc}"
+            )
+            self._reset_db_session()
+            return func(*args, **kwargs)
 
 
 class ModelListCore(BaseCore, Generic[L]):
@@ -314,9 +344,10 @@ class ModelListCore(BaseCore, Generic[L]):
 
         self._validate_order_column(order_column)
 
-        # Query the DAO
+        # Query the DAO with automatic retry on transient DB errors
         items: List[Any]
-        items, total_count = self._call_dao_list(
+        items, total_count = self._with_db_retry(
+            self._call_dao_list,
             filters=filters,
             order_column=order_column or "changed_on",
             order_direction=str(order_direction or "desc"),
@@ -543,7 +574,7 @@ class ModelGetInfoCore(BaseCore):
 
     def run_tool(self, identifier: int | str) -> BaseModel:
         try:
-            obj = self._find_object(identifier)
+            obj = self._with_db_retry(self._find_object, identifier)
             if obj is None:
                 error_data = self.error_schema(
                     error=(
@@ -607,11 +638,17 @@ class InstanceInfoCore(BaseCore):
         }
 
     def _calculate_basic_counts(self) -> Dict[str, int]:
-        """Calculate basic entity counts using DAOs."""
+        """Calculate basic entity counts using DAOs.
+
+        Each count is retried once on ``OperationalError`` to handle
+        stale DB connections.
+        """
         counts = {}
         for entity_name, dao_class in self.dao_classes.items():
             try:
-                counts[f"total_{entity_name}"] = dao_class.count()
+                counts[f"total_{entity_name}"] = self._with_db_retry(
+                    dao_class.count,
+                )
             except Exception as e:
                 self._log_warning(f"Failed to count {entity_name}: {e}")
                 counts[f"total_{entity_name}"] = 0

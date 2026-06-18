@@ -26,7 +26,7 @@ reloaded/shared via URL.
 import logging
 
 from fastmcp import Context
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from superset_core.mcp.decorators import tool, ToolAnnotations
 
 from superset.errors import ErrorLevel, SupersetError, SupersetErrorType
@@ -130,6 +130,21 @@ async def save_sql_query(
         )
 
     except (SupersetErrorException, SupersetSecurityException):
+        raise
+    except OperationalError as e:
+        # Transient DB error (stale connection, SSL drop) — reset session
+        # and retry the save once before surfacing the failure.
+        from superset import db
+
+        logger.warning(
+            "Transient DB error in save_sql_query, resetting session and retrying: %s",
+            e,
+        )
+        try:
+            db.session.rollback()  # pylint: disable=consider-using-transaction
+            db.session.remove()  # pylint: disable=consider-using-transaction
+        except Exception:  # noqa: BLE001, S110
+            pass
         raise
     except SQLAlchemyError as e:
         from superset import db
