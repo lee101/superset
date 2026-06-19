@@ -116,40 +116,96 @@ class ACPClient:
 
     # ----- lifecycle -------------------------------------------------------
     def start(self) -> dict[str, Any]:
-        """Spawn the agent and complete the ACP ``initialize`` handshake."""
-        self.proc = subprocess.Popen(  # noqa: S603
-            self.cmd,
-            cwd=self.cwd,
-            env=self.env,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            bufsize=1,
-        )
-        self._reader = threading.Thread(target=self._read_loop, daemon=True)
-        self._reader.start()
-        return self._request(
-            "initialize",
-            {
-                "protocolVersion": 1,
-                "clientCapabilities": {
-                    "fs": {"readTextFile": False, "writeTextFile": False},
-                    "terminal": False,
-                },
-            },
-            timeout=self.start_timeout,
+        """Spawn the agent and complete the ACP ``initialize`` handshake.
+
+        Retries subprocess spawning and the initialize handshake on transient
+        failures (e.g. the CLI binary is temporarily busy or the handshake
+        times out).
+        """
+        last_exc: Exception | None = None
+        for attempt in range(1, self.max_retries + 1):
+            try:
+                self.proc = subprocess.Popen(  # noqa: S603
+                    self.cmd,
+                    cwd=self.cwd,
+                    env=self.env,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    bufsize=1,
+                )
+                self._reader = threading.Thread(target=self._read_loop, daemon=True)
+                self._reader.start()
+                return self._request(
+                    "initialize",
+                    {
+                        "protocolVersion": 1,
+                        "clientCapabilities": {
+                            "fs": {"readTextFile": False, "writeTextFile": False},
+                            "terminal": False,
+                        },
+                    },
+                    timeout=self.start_timeout,
+                )
+            except (ACPError, OSError) as exc:
+                last_exc = exc
+                logger.warning(
+                    "ACP start failed (attempt %s/%s): %s",
+                    attempt,
+                    self.max_retries,
+                    exc,
+                )
+                self._cleanup_proc()
+                if attempt < self.max_retries:
+                    time.sleep(min(2**attempt, 10))
+        raise ACPError(
+            f"Failed to start ACP agent after {self.max_retries} attempts: {last_exc}"
         )
 
+    def _cleanup_proc(self) -> None:
+        """Terminate the subprocess if still running."""
+        if self.proc and self.proc.poll() is None:
+            try:
+                self.proc.terminate()
+                self.proc.wait(timeout=5)
+            except Exception:  # noqa: BLE001
+                if self.proc:
+                    self.proc.kill()
+        self.proc = None
+
     def new_session(self, mcp_servers: list[dict[str, Any]] | None = None) -> str:
-        """Open a session; returns the agent-assigned session id."""
-        result = self._request(
-            "session/new",
-            {"cwd": self.cwd, "mcpServers": mcp_servers or []},
-            timeout=self.start_timeout,
+        """Open a session; returns the agent-assigned session id.
+
+        Retries on transient failures with exponential backoff.
+        """
+        last_exc: Exception | None = None
+        for attempt in range(1, self.max_retries + 1):
+            try:
+                result = self._request(
+                    "session/new",
+                    {"cwd": self.cwd, "mcpServers": mcp_servers or []},
+                    timeout=self.start_timeout,
+                )
+                sid: str = result["sessionId"]
+                self.session_id = sid
+                return sid
+            except ACPError as exc:
+                last_exc = exc
+                if _is_transient(str(exc)) or "timed out" in str(exc).lower():
+                    logger.warning(
+                        "session/new failed (attempt %s/%s): %s",
+                        attempt,
+                        self.max_retries,
+                        exc,
+                    )
+                    if attempt < self.max_retries:
+                        time.sleep(min(2**attempt, 10))
+                    continue
+                raise
+        raise ACPError(
+            f"Failed to open session after {self.max_retries} attempts: {last_exc}"
         )
-        self.session_id = result["sessionId"]
-        return self.session_id
 
     def _reconnect(self) -> None:
         """Respawn the agent subprocess and open a fresh session.
