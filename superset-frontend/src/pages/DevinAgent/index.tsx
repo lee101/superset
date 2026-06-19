@@ -51,6 +51,8 @@ type FollowContext = {
   artifact_label: string;
 };
 
+type RetryableError = Error & { retryable?: boolean };
+
 type Turn = {
   prompt: string;
   parentLabel?: string;
@@ -523,7 +525,10 @@ export default function DevinAgent() {
           } catch {
             // Use the plain text response body.
           }
-          throw new Error(message);
+          const retryable = [502, 503, 504, 429].includes(response.status);
+          const err = new Error(message);
+          (err as RetryableError).retryable = retryable;
+          throw err;
         }
         if (!response.body) throw new Error(t('No response stream'));
 
@@ -558,13 +563,16 @@ export default function DevinAgent() {
             await stream();
             break;
           } catch (err) {
-            // Only auto-reconnect a connection that failed to establish; once
-            // the server is streaming, the backend handles agent retries itself.
+            // Retry on transport failures (connection refused, DNS, etc.)
+            // and retryable server errors (502, 503, 504, 429). Once the
+            // server is streaming, the backend handles agent retries itself.
             const transport =
               err instanceof TypeError ||
               (err instanceof Error &&
                 /network|fetch|load failed/i.test(err.message));
-            if (transport && attempt < MAX_RECONNECTS) {
+            const serverRetryable =
+              err instanceof Error && (err as RetryableError).retryable === true;
+            if ((transport || serverRetryable) && attempt < MAX_RECONNECTS) {
               const wait = Math.min(2 ** attempt, 8);
               patchLast(turn => ({
                 ...turn,

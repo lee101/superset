@@ -49,6 +49,15 @@ def _derive_title(turns: list[dict[str, Any]]) -> str:
     return "New chat"
 
 
+def _try_register_mcp(mcp_url: str, retries: int) -> bool:
+    """Attempt MCP registration with retries."""
+    for attempt in range(1, retries + 1):
+        if ensure_registered(mcp_url):
+            return True
+        logger.warning("MCP registration attempt %s/%s failed", attempt, retries)
+    return False
+
+
 class DevinAgentView(BaseSupersetView):
     """Serves the Felix/Devin agent SPA page and its streaming chat endpoint."""
 
@@ -74,7 +83,8 @@ class DevinAgentView(BaseSupersetView):
 
         config = current_app.config
         mcp_url = config.get("DEVIN_AGENT_MCP_URL", "http://127.0.0.1:5008/mcp/")
-        if not ensure_registered(mcp_url):
+        mcp_retries = int(config.get("DEVIN_AGENT_MCP_RETRIES", 3))
+        if not _try_register_mcp(mcp_url, mcp_retries):
             return self.json_response(
                 {"error": "Unable to register the Superset MCP server"},
                 status=503,
@@ -155,7 +165,8 @@ class DevinAgentView(BaseSupersetView):
     def create_chat(self) -> FlaskResponse:
         """Create a saved chat from a transcript; returns its id."""
         body = request.get_json(force=True, silent=True) or {}
-        turns = body.get("turns") if isinstance(body.get("turns"), list) else []
+        raw_turns = body.get("turns")
+        turns: list[dict[str, Any]] = raw_turns if isinstance(raw_turns, list) else []
         chat = DevinChat(
             title=(body.get("title") or _derive_title(turns))[:255],
             data=json.dumps(turns),
@@ -181,7 +192,8 @@ class DevinAgentView(BaseSupersetView):
         if chat is None:
             return self.json_response({"error": "Not found"}, status=404)
         body = request.get_json(force=True, silent=True) or {}
-        turns = body.get("turns") if isinstance(body.get("turns"), list) else []
+        raw_turns = body.get("turns")
+        turns: list[dict[str, Any]] = raw_turns if isinstance(raw_turns, list) else []
         chat.data = json.dumps(turns)
         chat.title = (body.get("title") or _derive_title(turns))[:255]
         db.session.commit()

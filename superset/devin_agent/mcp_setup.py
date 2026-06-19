@@ -26,24 +26,36 @@ from __future__ import annotations
 
 import logging
 import subprocess
+import time
 
 logger = logging.getLogger(__name__)
+
+_MAX_RETRIES = 3
+_RETRY_DELAY = 2.0
 
 DEFAULT_SERVER_NAME = "superset"
 
 
 def is_registered(name: str = DEFAULT_SERVER_NAME) -> bool:
-    try:
-        out = subprocess.run(  # noqa: S603
-            ["devin", "mcp", "get", name],  # noqa: S607
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        logger.warning("devin mcp get failed: %s", exc)
-        return False
-    return out.returncode == 0
+    for attempt in range(1, _MAX_RETRIES + 1):
+        try:
+            out = subprocess.run(  # noqa: S603
+                ["devin", "mcp", "get", name],  # noqa: S607
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            return out.returncode == 0
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.warning(
+                "devin mcp get failed (attempt %s/%s): %s",
+                attempt,
+                _MAX_RETRIES,
+                exc,
+            )
+            if attempt < _MAX_RETRIES:
+                time.sleep(_RETRY_DELAY)
+    return False
 
 
 def ensure_registered(
@@ -67,11 +79,26 @@ def ensure_registered(
     cmd = ["devin", "mcp", "add", "--scope", "user", "--transport", "http", name, url]
     for key, value in (headers or {}).items():
         cmd += ["--header", f"{key}: {value}"]
-    result = subprocess.run(  # noqa: S603
-        cmd, capture_output=True, text=True, timeout=60
+    last_stderr = ""
+    for attempt in range(1, _MAX_RETRIES + 1):
+        result = subprocess.run(  # noqa: S603
+            cmd, capture_output=True, text=True, timeout=60
+        )
+        if result.returncode == 0:
+            logger.info("Registered Superset MCP server '%s' -> %s", name, url)
+            return True
+        last_stderr = result.stderr.strip()
+        logger.warning(
+            "devin mcp add failed (attempt %s/%s): %s",
+            attempt,
+            _MAX_RETRIES,
+            last_stderr,
+        )
+        if attempt < _MAX_RETRIES:
+            time.sleep(_RETRY_DELAY)
+    logger.error(
+        "devin mcp add failed after %s attempts: %s",
+        _MAX_RETRIES,
+        last_stderr,
     )
-    if result.returncode != 0:
-        logger.error("devin mcp add failed: %s", result.stderr.strip())
-        return False
-    logger.info("Registered Superset MCP server '%s' -> %s", name, url)
-    return True
+    return False

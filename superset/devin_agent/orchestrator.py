@@ -33,6 +33,7 @@ from __future__ import annotations
 import logging
 import re
 import tempfile
+import time
 from collections.abc import Iterator
 from typing import Any
 
@@ -154,14 +155,42 @@ class DevinPipeline:
                 continue
         yield {"type": "error", "message": last_error or "All models failed"}
 
-    def _run_once(self, prompt: str, model: str) -> Iterator[dict[str, Any]]:
+    def _start_client(self, model: str) -> ACPClient:
+        """Start an ACP client with retries on the session setup handshake."""
         client = ACPClient(cwd=self.cwd, model=model, max_retries=self.max_retries)
+        last_exc: Exception | None = None
+        for attempt in range(1, self.max_retries + 1):
+            try:
+                client.start()
+                client.new_session()
+                return client
+            except ACPError as exc:
+                last_exc = exc
+                logger.warning(
+                    "Session setup failed (attempt %s/%s): %s",
+                    attempt,
+                    self.max_retries,
+                    exc,
+                )
+                client.close()
+                if attempt < self.max_retries:
+                    time.sleep(min(2**attempt, 10))
+                    client = ACPClient(
+                        cwd=self.cwd,
+                        model=model,
+                        max_retries=self.max_retries,
+                    )
+        raise ACPError(
+            f"Session setup failed after {self.max_retries} attempts: {last_exc}"
+        )
+
+    def _run_once(self, prompt: str, model: str) -> Iterator[dict[str, Any]]:
         seen_links: set[str] = set()
         reached: set[str] = set()
+        client: ACPClient | None = None
         try:
             yield {"type": "session_start", "model": model}
-            client.start()
-            client.new_session()
+            client = self._start_client(model)
             yield {"type": "session_ready", "session_id": client.session_id}
 
             for event in client.prompt_stream(prompt):
@@ -188,7 +217,8 @@ class DevinPipeline:
                 else None,
             }
         finally:
-            client.close()
+            if client is not None:
+                client.close()
 
     def _advance_stages(
         self, stage: str, reached: set[str]
