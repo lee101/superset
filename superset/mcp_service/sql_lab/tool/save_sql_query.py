@@ -32,6 +32,7 @@ from superset_core.mcp.decorators import tool, ToolAnnotations
 from superset.errors import ErrorLevel, SupersetError, SupersetErrorType
 from superset.exceptions import SupersetErrorException, SupersetSecurityException
 from superset.extensions import event_logger
+from superset.mcp_service.mcp_core import _retry_on_db_error
 from superset.mcp_service.sql_lab.schemas import (
     SaveSqlQueryRequest,
     SaveSqlQueryResponse,
@@ -74,8 +75,11 @@ async def save_sql_query(
 
         # 1. Validate database exists and user has access
         with event_logger.log_context(action="mcp.save_sql_query.db_validation"):
-            database = (
-                db.session.query(Database).filter_by(id=request.database_id).first()
+            database = _retry_on_db_error(
+                lambda: (
+                    db.session.query(Database).filter_by(id=request.database_id).first()
+                ),
+                logger=logger,
             )
             if not database:
                 raise SupersetErrorException(
