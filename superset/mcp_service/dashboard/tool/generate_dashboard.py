@@ -39,6 +39,7 @@ from superset.mcp_service.dashboard.schemas import (
     GenerateDashboardRequest,
     GenerateDashboardResponse,
 )
+from superset.mcp_service.mcp_core import _retry_on_db_error
 from superset.mcp_service.privacy import user_can_view_data_model_metadata
 from superset.mcp_service.utils.url_utils import get_superset_base_url
 from superset.utils import json
@@ -216,11 +217,14 @@ def generate_dashboard(  # noqa: C901
         from superset.models.slice import Slice
 
         with event_logger.log_context(action="mcp.generate_dashboard.chart_validation"):
-            chart_objects = (
-                db.session.query(Slice)
-                .filter(Slice.id.in_(request.chart_ids))
-                .order_by(Slice.id)
-                .all()
+            chart_objects = _retry_on_db_error(
+                lambda: (
+                    db.session.query(Slice)
+                    .filter(Slice.id.in_(request.chart_ids))
+                    .order_by(Slice.id)
+                    .all()
+                ),
+                logger=logger,
             )
             found_chart_ids = [chart.id for chart in chart_objects]
 

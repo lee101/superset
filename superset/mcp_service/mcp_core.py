@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 from abc import ABC, abstractmethod
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, Generic, List, Literal, Type, TypeVar
@@ -26,6 +27,7 @@ from typing import Any, Callable, Dict, Generic, List, Literal, Type, TypeVar
 from flask_appbuilder.models.sqla.interface import SQLAInterface
 from pydantic import BaseModel
 from sqlalchemy import func
+from sqlalchemy.exc import OperationalError, TimeoutError as SATimeoutError
 
 from superset.daos.base import BaseDAO, ColumnOperator, ColumnOperatorEnum
 from superset.extensions import db
@@ -69,6 +71,52 @@ F = TypeVar("F", bound=BaseModel)  # For filter types
 L = TypeVar("L", bound=BaseModel)  # For list response schemas
 
 
+_DB_RETRY_MAX_ATTEMPTS = 2
+_DB_RETRY_BASE_DELAY = 0.5
+
+
+def _retry_on_db_error(
+    func: Callable[..., T],
+    *args: Any,
+    logger: logging.Logger | None = None,
+    **kwargs: Any,
+) -> T:
+    """Execute a callable with retry on transient database connection errors.
+
+    Retries once on OperationalError or SQLAlchemy TimeoutError after
+    rolling back and removing the stale session. Non-connection errors
+    (e.g., IntegrityError) propagate immediately.
+    """
+    _logger = logger or logging.getLogger(__name__)
+    last_exc: Exception | None = None
+    for attempt in range(_DB_RETRY_MAX_ATTEMPTS):
+        try:
+            return func(*args, **kwargs)
+        except (OperationalError, SATimeoutError) as exc:
+            last_exc = exc
+            if attempt >= _DB_RETRY_MAX_ATTEMPTS - 1:
+                break
+            _logger.warning(
+                "DB operation failed (attempt %s/%s): %s. "
+                "Resetting session and retrying.",
+                attempt + 1,
+                _DB_RETRY_MAX_ATTEMPTS,
+                exc,
+            )
+            try:
+                db.session.rollback()
+            except Exception:  # noqa: BLE001, S110
+                _logger.debug("Rollback failed during retry cleanup", exc_info=True)
+            try:
+                db.session.remove()
+            except Exception:  # noqa: BLE001, S110
+                _logger.debug(
+                    "Session remove failed during retry cleanup", exc_info=True
+                )
+            time.sleep(_DB_RETRY_BASE_DELAY * (2**attempt))
+    raise last_exc  # type: ignore[misc]
+
+
 class BaseCore(ABC):
     """
     Abstract base class for all MCP Core classes.
@@ -77,6 +125,7 @@ class BaseCore(ABC):
     - Logger initialization
     - Abstract run_tool method that all subclasses must implement
     - Common error handling patterns
+    - Database retry helper for transient connection failures
     """
 
     def __init__(self, logger: logging.Logger | None = None) -> None:
@@ -91,6 +140,12 @@ class BaseCore(ABC):
         This method must be implemented by all subclasses.
         """
         pass
+
+    def _execute_with_db_retry(
+        self, func: Callable[..., T], *args: Any, **kwargs: Any
+    ) -> T:
+        """Execute a callable with retry on transient DB errors."""
+        return _retry_on_db_error(func, *args, logger=self.logger, **kwargs)
 
     def _log_error(self, error: Exception, context: str = "") -> None:
         """Log an error at DEBUG level for stack-trace context.
@@ -259,20 +314,24 @@ class ModelListCore(BaseCore, Generic[L]):
         search: str | None,
         columns_to_load: List[str],
     ) -> tuple[List[Any], int]:
-        """Call the DAO list method.
+        """Call the DAO list method with retry on transient DB errors.
 
         Subclasses may override to change the kwarg name used for filters.
         """
-        return self.dao_class.list(
-            column_operators=filters,
-            order_column=order_column,
-            order_direction=order_direction,
-            page=page,
-            page_size=page_size,
-            search=search,
-            search_columns=self.search_columns,
-            columns=columns_to_load,
-        )
+
+        def _do_list() -> tuple[List[Any], int]:
+            return self.dao_class.list(
+                column_operators=filters,
+                order_column=order_column,
+                order_direction=order_direction,
+                page=page,
+                page_size=page_size,
+                search=search,
+                search_columns=self.search_columns,
+                columns=columns_to_load,
+            )
+
+        return self._execute_with_db_retry(_do_list)
 
     def run_tool(
         self,
@@ -543,7 +602,7 @@ class ModelGetInfoCore(BaseCore):
 
     def run_tool(self, identifier: int | str) -> BaseModel:
         try:
-            obj = self._find_object(identifier)
+            obj = self._execute_with_db_retry(self._find_object, identifier)
             if obj is None:
                 error_data = self.error_schema(
                     error=(

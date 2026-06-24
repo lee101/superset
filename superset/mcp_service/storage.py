@@ -25,6 +25,7 @@ Reusable across caching middleware, OAuth providers, EventStore, etc.
 """
 
 import logging
+import time
 from importlib import import_module
 from typing import Any, Callable, Dict
 from urllib.parse import urlparse
@@ -32,6 +33,9 @@ from urllib.parse import urlparse
 from redis.asyncio import Redis
 
 logger = logging.getLogger(__name__)
+
+_REDIS_CONNECT_RETRIES = 3
+_REDIS_RETRY_DELAY = 1.0
 
 
 def get_mcp_store(
@@ -106,6 +110,34 @@ def _create_redis_store(
         logger.debug("MCP storage disabled - no CACHE_REDIS_URL configured")
         return None
 
+    for attempt in range(_REDIS_CONNECT_RETRIES):
+        try:
+            return _create_redis_client(redis_url, store_config, prefix, wrap)
+        except Exception as e:
+            if attempt >= _REDIS_CONNECT_RETRIES - 1:
+                logger.error(
+                    "Failed to create MCP store after %s attempts: %s",
+                    _REDIS_CONNECT_RETRIES,
+                    e,
+                )
+                return None
+            logger.warning(
+                "Redis connection failed (attempt %s/%s): %s. Retrying...",
+                attempt + 1,
+                _REDIS_CONNECT_RETRIES,
+                e,
+            )
+            time.sleep(_REDIS_RETRY_DELAY * (2**attempt))
+    return None
+
+
+def _create_redis_client(
+    redis_url: str,
+    store_config: Dict[str, Any],
+    prefix: str | Callable[[], str] | None = None,
+    wrap: bool = True,
+) -> Any | None:
+    """Internal helper to create the Redis client (single attempt)."""
     try:
         from key_value.aio.stores.redis import RedisStore
     except ImportError:
@@ -179,8 +211,7 @@ def _create_redis_store(
         logger.info("Created wrapped MCP RedisStore")
         return store
     except Exception as e:
-        logger.error("Failed to create MCP store: %s", e)
-        return None
+        raise RuntimeError(f"Failed to create MCP store: {e}") from e
 
 
 def _import_wrapper_class(class_path: str) -> type:

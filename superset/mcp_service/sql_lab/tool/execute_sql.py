@@ -39,6 +39,7 @@ from superset_core.queries.types import (
 from superset.errors import SupersetErrorType
 from superset.exceptions import OAuth2Error, OAuth2RedirectError
 from superset.extensions import event_logger
+from superset.mcp_service.mcp_core import _retry_on_db_error
 from superset.mcp_service.sql_lab.schemas import (
     ColumnInfo,
     ExecuteSqlRequest,
@@ -92,8 +93,11 @@ async def execute_sql(request: ExecuteSqlRequest, ctx: Context) -> ExecuteSqlRes
 
         # 1. Get database and check access
         with event_logger.log_context(action="mcp.execute_sql.db_validation"):
-            database = (
-                db.session.query(Database).filter_by(id=request.database_id).first()
+            database = _retry_on_db_error(
+                lambda: (
+                    db.session.query(Database).filter_by(id=request.database_id).first()
+                ),
+                logger=logger,
             )
             if not database:
                 await ctx.warning(
