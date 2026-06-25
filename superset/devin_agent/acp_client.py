@@ -116,7 +116,35 @@ class ACPClient:
 
     # ----- lifecycle -------------------------------------------------------
     def start(self) -> dict[str, Any]:
-        """Spawn the agent and complete the ACP ``initialize`` handshake."""
+        """Spawn the agent and complete the ACP ``initialize`` handshake.
+
+        Retries up to ``max_retries`` times on transient spawn/handshake failures
+        with exponential backoff.
+        """
+        last_exc: Exception | None = None
+        for attempt in range(self.max_retries):
+            try:
+                return self._start_once()
+            except (OSError, ACPError) as exc:
+                last_exc = exc
+                self._kill_proc()
+                if attempt < self.max_retries - 1:
+                    delay = min(2 ** (attempt + 1), 15)
+                    logger.info(
+                        "ACP start failed (attempt %s/%s), retrying in %ss: %s",
+                        attempt + 1,
+                        self.max_retries,
+                        delay,
+                        exc,
+                    )
+                    time.sleep(delay)
+        raise ACPError(
+            f"Failed to start ACP agent after {self.max_retries} attempts: {last_exc}"
+        )
+
+    def _start_once(self) -> dict[str, Any]:
+        """Single attempt to spawn and handshake with the agent."""
+        self._inbox = queue.Queue()
         self.proc = subprocess.Popen(  # noqa: S603
             self.cmd,
             cwd=self.cwd,
@@ -141,15 +169,47 @@ class ACPClient:
             timeout=self.start_timeout,
         )
 
+    def _kill_proc(self) -> None:
+        """Terminate/kill the subprocess if it's still running."""
+        if self.proc and self.proc.poll() is None:
+            try:
+                self.proc.terminate()
+                self.proc.wait(timeout=5)
+            except Exception:  # noqa: BLE001
+                self.proc.kill()
+
     def new_session(self, mcp_servers: list[dict[str, Any]] | None = None) -> str:
-        """Open a session; returns the agent-assigned session id."""
-        result = self._request(
-            "session/new",
-            {"cwd": self.cwd, "mcpServers": mcp_servers or []},
-            timeout=self.start_timeout,
+        """Open a session; returns the agent-assigned session id.
+
+        Retries up to ``max_retries`` times on transient failures.
+        """
+        last_exc: Exception | None = None
+        for attempt in range(self.max_retries):
+            try:
+                result = self._request(
+                    "session/new",
+                    {"cwd": self.cwd, "mcpServers": mcp_servers or []},
+                    timeout=self.start_timeout,
+                )
+                self.session_id = result["sessionId"]
+                return self.session_id
+            except ACPError as exc:
+                last_exc = exc
+                if attempt < self.max_retries - 1 and _is_transient(str(exc)):
+                    delay = min(2 ** (attempt + 1), 15)
+                    logger.info(
+                        "ACP new_session failed (attempt %s/%s), retrying in %ss: %s",
+                        attempt + 1,
+                        self.max_retries,
+                        delay,
+                        exc,
+                    )
+                    time.sleep(delay)
+                else:
+                    raise
+        raise ACPError(
+            f"Failed to create session after {self.max_retries} attempts: {last_exc}"
         )
-        self.session_id = result["sessionId"]
-        return self.session_id
 
     def _reconnect(self) -> None:
         """Respawn the agent subprocess and open a fresh session.
@@ -159,13 +219,7 @@ class ACPClient:
         prompt is self-contained, so the agent simply restarts the work.
         """
         logger.info("Reconnecting to ACP agent")
-        try:
-            if self.proc and self.proc.poll() is None:
-                self.proc.terminate()
-                self.proc.wait(timeout=5)
-        except Exception:  # noqa: BLE001
-            if self.proc:
-                self.proc.kill()
+        self._kill_proc()
         # Drop any stale frames (e.g. the old process_exit sentinel).
         self._inbox = queue.Queue()
         self.start()

@@ -14,7 +14,11 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-from superset.devin_agent.acp_client import _normalize
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from superset.devin_agent.acp_client import _normalize, ACPClient, ACPError
 
 
 def test_normalize_thought_and_message() -> None:
@@ -61,3 +65,61 @@ def test_normalize_ignores_unknown_and_non_dict() -> None:
     assert _normalize({"update": {"sessionUpdate": "config_option_update"}}) is None
     assert _normalize({"update": "not-a-dict"}) is None
     assert _normalize({}) is None
+
+
+@patch("superset.devin_agent.acp_client.time.sleep")
+@patch.object(ACPClient, "_start_once")
+def test_start_retries_on_os_error(
+    mock_start_once: MagicMock, mock_sleep: MagicMock
+) -> None:
+    mock_start_once.side_effect = [
+        OSError("spawn failed"),
+        OSError("spawn failed again"),
+        {"protocolVersion": 1},
+    ]
+    client = ACPClient(cwd="/tmp", model="opus", max_retries=3)  # noqa: S108
+    result = client.start()
+    assert result == {"protocolVersion": 1}
+    assert mock_start_once.call_count == 3
+    assert mock_sleep.call_count == 2
+
+
+@patch("superset.devin_agent.acp_client.time.sleep")
+@patch.object(ACPClient, "_start_once")
+def test_start_raises_after_exhausting_retries(
+    mock_start_once: MagicMock, mock_sleep: MagicMock
+) -> None:
+    mock_start_once.side_effect = OSError("persistent failure")
+    client = ACPClient(cwd="/tmp", model="opus", max_retries=3)  # noqa: S108
+    with pytest.raises(ACPError, match="Failed to start ACP agent after 3 attempts"):
+        client.start()
+    assert mock_start_once.call_count == 3
+
+
+@patch("superset.devin_agent.acp_client.time.sleep")
+@patch.object(ACPClient, "_request")
+def test_new_session_retries_on_transient_error(
+    mock_request: MagicMock, mock_sleep: MagicMock
+) -> None:
+    mock_request.side_effect = [
+        ACPError("connection timeout"),
+        {"sessionId": "sess-123"},
+    ]
+    client = ACPClient(cwd="/tmp", model="opus", max_retries=3)  # noqa: S108
+    client.proc = MagicMock()
+    result = client.new_session()
+    assert result == "sess-123"
+    assert mock_request.call_count == 2
+
+
+@patch("superset.devin_agent.acp_client.time.sleep")
+@patch.object(ACPClient, "_request")
+def test_new_session_does_not_retry_non_transient_error(
+    mock_request: MagicMock, mock_sleep: MagicMock
+) -> None:
+    mock_request.side_effect = ACPError("invalid model specified")
+    client = ACPClient(cwd="/tmp", model="opus", max_retries=3)  # noqa: S108
+    client.proc = MagicMock()
+    with pytest.raises(ACPError, match="invalid model specified"):
+        client.new_session()
+    assert mock_request.call_count == 1
