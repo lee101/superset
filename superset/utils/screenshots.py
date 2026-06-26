@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import base64
 import logging
+import time
 from datetime import datetime
 from enum import Enum
 from io import BytesIO
@@ -286,14 +287,32 @@ class BaseScreenshot:
         logger.info("Processing url for thumbnail: %s", cache_key)
         cache_payload.computing()
         image = None
-        # Assuming all sorts of things can go wrong with Selenium
-        try:
-            logger.info("trying to generate screenshot")
-            with event_logger.log_context(f"screenshot.compute.{self.thumbnail_type}"):
-                image = self.get_screenshot(user=user, window_size=window_size)
-        except Exception as ex:  # pylint: disable=broad-except
-            logger.warning("Failed at generating thumbnail %s", ex, exc_info=True)
-            cache_payload.error()
+        retries = app.config.get("SCREENSHOT_SELENIUM_RETRIES", 5)
+        for attempt in range(retries):
+            try:
+                logger.info(
+                    "Generating screenshot (attempt %d/%d)", attempt + 1, retries
+                )
+                with event_logger.log_context(
+                    f"screenshot.compute.{self.thumbnail_type}"
+                ):
+                    image = self.get_screenshot(user=user, window_size=window_size)
+                if image:
+                    break
+            except Exception as ex:  # pylint: disable=broad-except
+                logger.warning(
+                    "Screenshot attempt %d/%d failed: %s",
+                    attempt + 1,
+                    retries,
+                    ex,
+                    exc_info=True,
+                )
+                if attempt < retries - 1:
+                    delay = min(2**attempt, 30)
+                    logger.info("Retrying screenshot in %ds", delay)
+                    time.sleep(delay)
+                else:
+                    cache_payload.error()
         if image and window_size != thumb_size:
             try:
                 image = self.resize_image(image, thumb_size=thumb_size)
