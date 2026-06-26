@@ -21,6 +21,7 @@ from datetime import datetime
 from email.utils import make_msgid, parseaddr
 from typing import Any, Optional
 
+import backoff
 import nh3
 from flask import current_app
 from flask_babel import gettext as __
@@ -30,7 +31,10 @@ from superset import is_feature_enabled
 from superset.exceptions import SupersetErrorsException
 from superset.reports.models import ReportRecipientType
 from superset.reports.notifications.base import BaseNotification
-from superset.reports.notifications.exceptions import NotificationError
+from superset.reports.notifications.exceptions import (
+    NotificationError,
+    NotificationUnprocessableException,
+)
 from superset.utils import json
 from superset.utils.core import HeaderDataType, send_email_smtp
 from superset.utils.decorators import statsd_gauge
@@ -233,6 +237,13 @@ class EmailNotification(BaseNotification):  # pylint: disable=too-few-public-met
         # To accommodate backward compatibility
         return json.loads(self._recipient.recipient_config_json).get("bccTarget", "")
 
+    @backoff.on_exception(
+        backoff.expo,
+        NotificationUnprocessableException,
+        factor=10,
+        base=2,
+        max_tries=5,
+    )
     @statsd_gauge("reports.email.send")
     def send(self) -> None:
         subject = self._get_subject()
@@ -268,5 +279,7 @@ class EmailNotification(BaseNotification):  # pylint: disable=too-few-public-met
             raise NotificationError(
                 ";".join([error.message for error in ex.errors])
             ) from ex
+        except (OSError, TimeoutError) as ex:
+            raise NotificationUnprocessableException(str(ex)) from ex
         except Exception as ex:
             raise NotificationError(str(ex)) from ex

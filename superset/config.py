@@ -1984,7 +1984,7 @@ ALERT_REPORTS_DEFAULT_CRON_VALUE = "0 0 * * *"  # every day
 ALERT_REPORTS_NOTIFICATION_DRY_RUN = False
 # Max tries to run queries to prevent false errors caused by transient errors
 # being returned to users. Set to a value >1 to enable retries.
-ALERT_REPORTS_QUERY_EXECUTION_MAX_TRIES = 1
+ALERT_REPORTS_QUERY_EXECUTION_MAX_TRIES = 3
 # Custom width for screenshots
 ALERT_REPORTS_MIN_CUSTOM_SCREENSHOT_WIDTH = 600
 ALERT_REPORTS_MAX_CUSTOM_SCREENSHOT_WIDTH = 2400
