@@ -19,6 +19,7 @@
 import logging
 from typing import Callable, Optional
 
+import backoff
 from flask import current_app as app
 from slack_sdk import WebClient
 from slack_sdk.errors import SlackApiError
@@ -197,10 +198,24 @@ def should_use_v2_api() -> bool:
         return False
 
 
+@backoff.on_exception(
+    backoff.expo,
+    SlackApiError,
+    max_tries=3,
+    factor=2,
+    giveup=lambda e: (
+        e.response is not None
+        and e.response.status_code is not None
+        and e.response.status_code < 500
+        and e.response.status_code != 429
+    ),
+)
 def get_user_avatar(email: str, client: WebClient = None) -> str:
     client = client or get_slack_client()
     try:
         response = client.users_lookupByEmail(email=email)
+    except SlackApiError:
+        raise
     except Exception as ex:
         raise SlackClientError(f"Failed to lookup user by email: {email}") from ex
 

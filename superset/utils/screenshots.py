@@ -209,9 +209,24 @@ class BaseScreenshot:
     def get_screenshot(
         self, user: User, window_size: WindowSize | None = None
     ) -> bytes | None:
-        driver = self.driver(window_size)
-        self.screenshot = driver.get_screenshot(self.url, self.element, user)
-        return self.screenshot
+        retries = app.config.get("SCREENSHOT_SELENIUM_RETRIES", 2)
+        last_exc: Exception | None = None
+        for attempt in range(1, retries + 1):
+            try:
+                driver = self.driver(window_size)
+                self.screenshot = driver.get_screenshot(self.url, self.element, user)
+                return self.screenshot
+            except Exception as ex:  # pylint: disable=broad-except
+                last_exc = ex
+                logger.warning(
+                    "Screenshot attempt %d/%d failed: %s",
+                    attempt,
+                    retries,
+                    ex,
+                )
+        if last_exc:
+            raise last_exc
+        return None
 
     def get_cache_key(
         self,

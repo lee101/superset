@@ -15,12 +15,14 @@
 # specific language governing permissions and limitations
 # under the License.
 import logging
+import smtplib
 import textwrap
 from dataclasses import dataclass
 from datetime import datetime
 from email.utils import make_msgid, parseaddr
 from typing import Any, Optional
 
+import backoff
 import nh3
 from flask import current_app
 from flask_babel import gettext as __
@@ -233,6 +235,12 @@ class EmailNotification(BaseNotification):  # pylint: disable=too-few-public-met
         # To accommodate backward compatibility
         return json.loads(self._recipient.recipient_config_json).get("bccTarget", "")
 
+    @backoff.on_exception(
+        backoff.expo,
+        (smtplib.SMTPServerDisconnected, smtplib.SMTPConnectError, OSError),
+        max_tries=3,
+        factor=2,
+    )
     @statsd_gauge("reports.email.send")
     def send(self) -> None:
         subject = self._get_subject()
