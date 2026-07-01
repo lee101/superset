@@ -21,6 +21,7 @@ from typing import Any, Optional, TypedDict, Union
 from urllib import request
 from urllib.error import URLError
 
+import backoff
 from celery.beat import SchedulingError
 from celery.utils.log import get_task_logger
 from flask import current_app
@@ -236,46 +237,56 @@ class DashboardTagsStrategy(Strategy):  # pylint: disable=too-few-public-methods
 strategies = [DummyStrategy, TopNDashboardsStrategy, DashboardTagsStrategy]
 
 
+@backoff.on_exception(
+    backoff.expo,
+    URLError,
+    max_tries=3,
+    factor=2,
+)
+def _fetch_url_with_retry(
+    url: str, data: str, headers: dict[str, str]
+) -> dict[str, str]:
+    """
+    Make the HTTP request to warm up the cache, with retry on URLError.
+    """
+    req = request.Request(  # noqa: S310
+        url, data=bytes(data, "utf-8"), headers=headers, method="PUT"
+    )
+    response = request.urlopen(  # pylint: disable=consider-using-with  # noqa: S310
+        req, timeout=600
+    )
+    logger.info("Fetched %s with payload %s, status code: %s", url, data, response.code)
+    if response.code == 200:
+        return {"success": data, "response": response.read().decode("utf-8")}
+    logger.error(
+        "Error fetching %s with payload %s, status code: %s",
+        url,
+        data,
+        response.code,
+    )
+    return {"error": data, "status_code": response.code}
+
+
 @celery_app.task(name="fetch_url")
 def fetch_url(data: str, headers: dict[str, str]) -> dict[str, str]:
     """
-    Celery job to fetch url
+    Celery job to fetch url.
     """
-    result = {}
+    url = get_url_path("ChartRestApi.warm_up_cache")
+
+    if is_secure_url(url):
+        logger.info("URL '%s' is secure. Adding Referer header.", url)
+        headers.update({"Referer": url})
+
+    # Fetch CSRF token for API request
+    headers.update(fetch_csrf_token(headers))
+
+    logger.info("Fetching %s with payload %s", url, data)
     try:
-        url = get_url_path("ChartRestApi.warm_up_cache")
-
-        if is_secure_url(url):
-            logger.info("URL '%s' is secure. Adding Referer header.", url)
-            headers.update({"Referer": url})
-
-        # Fetch CSRF token for API request
-        headers.update(fetch_csrf_token(headers))
-
-        logger.info("Fetching %s with payload %s", url, data)
-        req = request.Request(  # noqa: S310
-            url, data=bytes(data, "utf-8"), headers=headers, method="PUT"
-        )
-        response = request.urlopen(  # pylint: disable=consider-using-with  # noqa: S310
-            req, timeout=600
-        )
-        logger.info(
-            "Fetched %s with payload %s, status code: %s", url, data, response.code
-        )
-        if response.code == 200:
-            result = {"success": data, "response": response.read().decode("utf-8")}
-        else:
-            result = {"error": data, "status_code": response.code}
-            logger.error(
-                "Error fetching %s with payload %s, status code: %s",
-                url,
-                data,
-                response.code,
-            )
+        return _fetch_url_with_retry(url, data, headers)
     except URLError as err:
         logger.exception("Error warming up cache!")
-        result = {"error": data, "exception": str(err)}
-    return result
+        return {"error": data, "exception": str(err)}
 
 
 @celery_app.task(name="cache-warmup")

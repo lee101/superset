@@ -38,6 +38,7 @@ from typing import (
 from urllib.parse import urlencode, urljoin
 from uuid import UUID, uuid4
 
+import backoff
 import pandas as pd
 import requests
 from apispec import APISpec
@@ -783,6 +784,17 @@ class BaseEngineSpec:  # pylint: disable=too-many-public-methods
         return urljoin(uri, "?" + urlencode(params))
 
     @classmethod
+    @backoff.on_exception(
+        backoff.expo,
+        requests.exceptions.RequestException,
+        max_tries=3,
+        factor=2,
+        giveup=lambda e: (
+            isinstance(e, requests.exceptions.HTTPError)
+            and e.response is not None
+            and e.response.status_code < 500
+        ),
+    )
     def get_oauth2_token(
         cls,
         config: OAuth2ClientConfig,
@@ -794,6 +806,9 @@ class BaseEngineSpec:  # pylint: disable=too-many-public-methods
 
         If code_verifier is provided (PKCE flow), it will be included in the
         token request per RFC 7636.
+
+        Retries on transient network/server errors with exponential backoff.
+        Client errors (4xx) are not retried.
         """
         timeout = app.config["DATABASE_OAUTH2_TIMEOUT"].total_seconds()
         uri = config["token_request_uri"]
@@ -818,6 +833,20 @@ class BaseEngineSpec:  # pylint: disable=too-many-public-methods
         return response.json()
 
     @classmethod
+    @backoff.on_exception(
+        backoff.expo,
+        requests.exceptions.RequestException,
+        max_tries=3,
+        factor=2,
+        giveup=lambda e: (
+            (
+                isinstance(e, requests.exceptions.HTTPError)
+                and e.response is not None
+                and e.response.status_code < 500
+            )
+            or isinstance(e, OAuth2TokenRefreshError)
+        ),
+    )
     def get_oauth2_fresh_token(
         cls,
         config: OAuth2ClientConfig,
@@ -825,6 +854,9 @@ class BaseEngineSpec:  # pylint: disable=too-many-public-methods
     ) -> OAuth2TokenResponse:
         """
         Refresh an access token that has expired.
+
+        Retries on transient network/server errors with exponential backoff.
+        Client errors (4xx) and OAuth2TokenRefreshError are not retried.
         """
         timeout = app.config["DATABASE_OAUTH2_TIMEOUT"].total_seconds()
         uri = config["token_request_uri"]

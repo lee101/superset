@@ -22,8 +22,10 @@ import traceback
 from http.client import HTTPResponse
 from typing import cast, TYPE_CHECKING
 from urllib import request
+from urllib.error import URLError
 from uuid import UUID, uuid4
 
+import backoff
 from celery.utils.log import get_task_logger
 from flask import g
 from superset_core.tasks.types import TaskProperties, TaskScope
@@ -117,11 +119,19 @@ def get_current_user() -> str | None:
     return None
 
 
+@backoff.on_exception(
+    backoff.expo,
+    URLError,
+    max_tries=3,
+    factor=2,
+)
 def fetch_csrf_token(
     headers: dict[str, str], session_cookie_name: str = "session"
 ) -> dict[str, str]:
     """
-    Fetches a CSRF token for API requests
+    Fetches a CSRF token for API requests.
+
+    Retries on URLError (network/server failures) with exponential backoff.
 
     :param headers: A map of headers to use in the request, including the session cookie
     :returns: A map of headers, including the session cookie and csrf token
