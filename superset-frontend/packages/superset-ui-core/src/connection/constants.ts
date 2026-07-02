@@ -31,7 +31,12 @@ export const CACHE_KEY = '@SUPERSET-UI/CONNECTION';
 
 export const DEFAULT_FETCH_RETRY_OPTIONS: FetchRetryOptions = {
   retries: 3,
-  retryDelay: 1000,
+  retryDelay(attempt: number) {
+    const baseDelay = 1000;
+    const delay = baseDelay * 2 ** attempt;
+    const jitter = Math.random() * 1000;
+    return Math.min(delay + jitter, 10000);
+  },
   retryOn: [502, 503, 504],
 };
 
