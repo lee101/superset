@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any, Optional, TypedDict, Union
 from urllib import request
 from urllib.error import URLError
@@ -237,44 +238,68 @@ strategies = [DummyStrategy, TopNDashboardsStrategy, DashboardTagsStrategy]
 
 
 @celery_app.task(name="fetch_url")
-def fetch_url(data: str, headers: dict[str, str]) -> dict[str, str]:
+def fetch_url(
+    data: str, headers: dict[str, str], max_retries: int = 3
+) -> dict[str, str]:
     """
-    Celery job to fetch url
+    Celery job to fetch url, with retry on transient network errors.
     """
-    result = {}
-    try:
-        url = get_url_path("ChartRestApi.warm_up_cache")
+    result: dict[str, str] = {}
+    url = get_url_path("ChartRestApi.warm_up_cache")
 
-        if is_secure_url(url):
-            logger.info("URL '%s' is secure. Adding Referer header.", url)
-            headers.update({"Referer": url})
+    if is_secure_url(url):
+        logger.info("URL '%s' is secure. Adding Referer header.", url)
+        headers.update({"Referer": url})
 
-        # Fetch CSRF token for API request
-        headers.update(fetch_csrf_token(headers))
+    # Fetch CSRF token for API request
+    headers.update(fetch_csrf_token(headers))
 
-        logger.info("Fetching %s with payload %s", url, data)
-        req = request.Request(  # noqa: S310
-            url, data=bytes(data, "utf-8"), headers=headers, method="PUT"
-        )
-        response = request.urlopen(  # pylint: disable=consider-using-with  # noqa: S310
-            req, timeout=600
-        )
-        logger.info(
-            "Fetched %s with payload %s, status code: %s", url, data, response.code
-        )
-        if response.code == 200:
-            result = {"success": data, "response": response.read().decode("utf-8")}
-        else:
-            result = {"error": data, "status_code": response.code}
-            logger.error(
-                "Error fetching %s with payload %s, status code: %s",
+    for attempt in range(max_retries):
+        try:
+            logger.info(
+                "Fetching %s with payload %s (attempt %d)",
                 url,
                 data,
-                response.code,
+                attempt + 1,
             )
-    except URLError as err:
-        logger.exception("Error warming up cache!")
-        result = {"error": data, "exception": str(err)}
+            req = request.Request(  # noqa: S310
+                url, data=bytes(data, "utf-8"), headers=headers, method="PUT"
+            )
+            response = request.urlopen(  # pylint: disable=consider-using-with  # noqa: S310
+                req, timeout=600
+            )
+            logger.info(
+                "Fetched %s with payload %s, status code: %s", url, data, response.code
+            )
+            if response.code == 200:
+                result = {"success": data, "response": response.read().decode("utf-8")}
+            else:
+                result = {"error": data, "status_code": str(response.code)}
+                logger.error(
+                    "Error fetching %s with payload %s, status code: %s",
+                    url,
+                    data,
+                    response.code,
+                )
+            return result
+        except URLError as err:
+            if attempt < max_retries - 1:
+                delay = 2**attempt
+                logger.warning(
+                    "Transient error warming up cache (attempt %d/%d): %s. "
+                    "Retrying in %ds...",
+                    attempt + 1,
+                    max_retries,
+                    err,
+                    delay,
+                )
+                time.sleep(delay)
+            else:
+                logger.exception(
+                    "Error warming up cache after %d attempts!",
+                    max_retries,
+                )
+                result = {"error": data, "exception": str(err)}
     return result
 
 
