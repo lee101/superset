@@ -20,6 +20,7 @@ import logging
 from functools import partial
 from typing import Iterable
 
+from celery import Task
 from flask import current_app as app, g
 
 from superset import security_manager
@@ -296,9 +297,19 @@ class SyncPermissionsCommand(BaseCommand):
                     chart.schema_perm = new_schema_perm_name
 
 
-@celery_app.task(name="sync_database_permissions", soft_time_limit=600)
+@celery_app.task(
+    name="sync_database_permissions",
+    soft_time_limit=600,
+    bind=True,
+    autoretry_for=(Exception,),
+    retry_kwargs={"max_retries": 3, "countdown": 60},
+    retry_backoff=True,
+)
 def sync_database_permissions_task(
-    database_id: int, username: str, old_db_connection_name: str
+    self: Task,
+    database_id: int,
+    username: str,
+    old_db_connection_name: str,
 ) -> None:
     """
     Celery task that triggers the SyncPermissionsCommand in async mode.

@@ -20,6 +20,7 @@
 import logging
 from typing import cast, Optional
 
+from celery import Task
 from flask import current_app
 
 from superset import security_manager, thumbnail_cache
@@ -34,8 +35,16 @@ from superset.utils.webdriver import WindowSize
 logger = logging.getLogger(__name__)
 
 
-@celery_app.task(name="cache_chart_thumbnail", soft_time_limit=300)
+@celery_app.task(
+    name="cache_chart_thumbnail",
+    soft_time_limit=300,
+    bind=True,
+    autoretry_for=(Exception,),
+    retry_kwargs={"max_retries": 3, "countdown": 30},
+    retry_backoff=True,
+)
 def cache_chart_thumbnail(
+    self: Task,
     current_user: Optional[str],
     chart_id: str,
     force: bool,
@@ -71,8 +80,16 @@ def cache_chart_thumbnail(
     return None
 
 
-@celery_app.task(name="cache_dashboard_thumbnail", soft_time_limit=300)
+@celery_app.task(
+    name="cache_dashboard_thumbnail",
+    soft_time_limit=300,
+    bind=True,
+    autoretry_for=(Exception,),
+    retry_kwargs={"max_retries": 3, "countdown": 30},
+    retry_backoff=True,
+)
 def cache_dashboard_thumbnail(
+    self: Task,
     current_user: Optional[str],
     dashboard_id: int,
     force: bool,
@@ -108,8 +125,16 @@ def cache_dashboard_thumbnail(
         )
 
 
-@celery_app.task(name="cache_dashboard_screenshot", soft_time_limit=300)
+@celery_app.task(
+    name="cache_dashboard_screenshot",
+    soft_time_limit=300,
+    bind=True,
+    autoretry_for=(Exception,),
+    retry_kwargs={"max_retries": 3, "countdown": 30},
+    retry_backoff=True,
+)
 def cache_dashboard_screenshot(  # pylint: disable=too-many-arguments
+    self: Task,
     username: str,
     dashboard_id: int,
     dashboard_url: str,

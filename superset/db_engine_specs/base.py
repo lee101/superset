@@ -38,6 +38,7 @@ from typing import (
 from urllib.parse import urlencode, urljoin
 from uuid import UUID, uuid4
 
+import backoff
 import pandas as pd
 import requests
 from apispec import APISpec
@@ -783,6 +784,16 @@ class BaseEngineSpec:  # pylint: disable=too-many-public-methods
         return urljoin(uri, "?" + urlencode(params))
 
     @classmethod
+    @backoff.on_exception(
+        backoff.expo,
+        requests.exceptions.RequestException,
+        max_tries=3,
+        giveup=lambda e: (
+            isinstance(e, requests.exceptions.HTTPError)
+            and e.response is not None
+            and e.response.status_code < 500
+        ),
+    )
     def get_oauth2_token(
         cls,
         config: OAuth2ClientConfig,
@@ -818,6 +829,16 @@ class BaseEngineSpec:  # pylint: disable=too-many-public-methods
         return response.json()
 
     @classmethod
+    @backoff.on_exception(
+        backoff.expo,
+        requests.exceptions.RequestException,
+        max_tries=3,
+        giveup=lambda e: (
+            isinstance(e, requests.exceptions.HTTPError)
+            and e.response is not None
+            and e.response.status_code < 500
+        ),
+    )
     def get_oauth2_fresh_token(
         cls,
         config: OAuth2ClientConfig,

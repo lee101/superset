@@ -113,7 +113,13 @@ def scheduler(self: Task) -> None:  # pylint: disable=unused-argument
             execute.apply_async((active_schedule.id,), **async_options)
 
 
-@celery_app.task(name="reports.execute", bind=True)
+@celery_app.task(
+    name="reports.execute",
+    bind=True,
+    autoretry_for=(ReportScheduleUnexpectedError,),
+    retry_kwargs={"max_retries": 2, "countdown": 30},
+    retry_backoff=True,
+)
 def execute(self: Task, report_schedule_id: int) -> None:
     stats_logger: BaseStatsLogger = current_app.config["STATS_LOGGER"]
     stats_logger.incr("reports.execute")
@@ -148,8 +154,14 @@ def execute(self: Task, report_schedule_id: int) -> None:
             self.update_state(state="FAILURE")
 
 
-@celery_app.task(name="reports.prune_log")
-def prune_log() -> None:
+@celery_app.task(
+    name="reports.prune_log",
+    bind=True,
+    autoretry_for=(Exception,),
+    retry_kwargs={"max_retries": 3, "countdown": 60},
+    retry_backoff=True,
+)
+def prune_log(self: Task) -> None:
     stats_logger: BaseStatsLogger = current_app.config["STATS_LOGGER"]
     stats_logger.incr("reports.prune_log")
 
@@ -161,7 +173,13 @@ def prune_log() -> None:
         logger.exception("An exception occurred while pruning report schedule logs")
 
 
-@celery_app.task(name="prune_query", bind=True)
+@celery_app.task(
+    name="prune_query",
+    bind=True,
+    autoretry_for=(Exception,),
+    retry_kwargs={"max_retries": 3, "countdown": 60},
+    retry_backoff=True,
+)
 def prune_query(
     self: Task, retention_period_days: int | None = None, **kwargs: Any
 ) -> None:
@@ -184,7 +202,13 @@ def prune_query(
         logger.exception("An error occurred while pruning queries: %s", ex)
 
 
-@celery_app.task(name="prune_logs", bind=True)
+@celery_app.task(
+    name="prune_logs",
+    bind=True,
+    autoretry_for=(Exception,),
+    retry_kwargs={"max_retries": 3, "countdown": 60},
+    retry_backoff=True,
+)
 def prune_logs(
     self: Task,
     retention_period_days: int | None = None,
@@ -210,7 +234,13 @@ def prune_logs(
         logger.exception("An error occurred while pruning logs: %s", ex)
 
 
-@celery_app.task(name="prune_tasks", bind=True)
+@celery_app.task(
+    name="prune_tasks",
+    bind=True,
+    autoretry_for=(Exception,),
+    retry_kwargs={"max_retries": 3, "countdown": 60},
+    retry_backoff=True,
+)
 def prune_tasks(
     self: Task,
     retention_period_days: int | None = None,
