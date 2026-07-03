@@ -16,6 +16,7 @@
 # under the License.
 import logging
 
+from celery import Task
 from flask import current_app
 
 from superset.extensions import celery_app
@@ -24,8 +25,14 @@ from superset.utils.slack import get_channels
 logger = logging.getLogger(__name__)
 
 
-@celery_app.task(name="slack.cache_channels")
-def cache_channels() -> None:
+@celery_app.task(
+    name="slack.cache_channels",
+    bind=True,
+    autoretry_for=(Exception,),
+    retry_kwargs={"max_retries": 3, "countdown": 30},
+    retry_backoff=True,
+)
+def cache_channels(self: Task) -> None:
     cache_timeout = current_app.config["SLACK_CACHE_TIMEOUT"]
     retry_count = current_app.config.get("SLACK_API_RATE_LIMIT_RETRY_COUNT", 2)
 

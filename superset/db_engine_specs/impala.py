@@ -23,6 +23,7 @@ import time
 from datetime import datetime
 from typing import Any, Optional, TYPE_CHECKING
 
+import backoff
 import requests
 from flask import current_app as app
 from sqlalchemy import types
@@ -198,6 +199,11 @@ class ImpalaEngineSpec(BaseEngineSpec):
         return f"{guid[-16:]}:{guid[:16]}"
 
     @classmethod
+    @backoff.on_exception(
+        backoff.expo,
+        requests.exceptions.RequestException,
+        max_tries=3,
+    )
     def cancel_query(cls, cursor: Any, query: Query, cancel_query_id: str) -> bool:
         """
         Cancel query in the underlying database.
@@ -211,6 +217,8 @@ class ImpalaEngineSpec(BaseEngineSpec):
             impala_host = query.database.url_object.host
             url = f"http://{impala_host}:25000/cancel_query?query_id={cancel_query_id}"
             response = requests.post(url, timeout=3)
+        except requests.exceptions.RequestException:
+            raise
         except Exception:  # pylint: disable=broad-except
             return False
 

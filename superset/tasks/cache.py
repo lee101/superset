@@ -21,6 +21,7 @@ from typing import Any, Optional, TypedDict, Union
 from urllib import request
 from urllib.error import URLError
 
+from celery import Task
 from celery.beat import SchedulingError
 from celery.utils.log import get_task_logger
 from flask import current_app
@@ -236,8 +237,18 @@ class DashboardTagsStrategy(Strategy):  # pylint: disable=too-few-public-methods
 strategies = [DummyStrategy, TopNDashboardsStrategy, DashboardTagsStrategy]
 
 
-@celery_app.task(name="fetch_url")
-def fetch_url(data: str, headers: dict[str, str]) -> dict[str, str]:
+@celery_app.task(
+    name="fetch_url",
+    bind=True,
+    autoretry_for=(URLError,),
+    retry_kwargs={"max_retries": 3, "countdown": 10},
+    retry_backoff=True,
+)
+def fetch_url(
+    self: Task,
+    data: str,
+    headers: dict[str, str],
+) -> dict[str, str]:
     """
     Celery job to fetch url
     """
@@ -278,9 +289,15 @@ def fetch_url(data: str, headers: dict[str, str]) -> dict[str, str]:
     return result
 
 
-@celery_app.task(name="cache-warmup")
+@celery_app.task(
+    name="cache-warmup",
+    bind=True,
+    autoretry_for=(Exception,),
+    retry_kwargs={"max_retries": 3, "countdown": 60},
+    retry_backoff=True,
+)
 def cache_warmup(
-    strategy_name: str, *args: Any, **kwargs: Any
+    self: Task, strategy_name: str, *args: Any, **kwargs: Any
 ) -> Union[dict[str, list[str]], str]:
     """
     Warm up cache.
